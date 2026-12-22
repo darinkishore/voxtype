@@ -32,6 +32,9 @@
         commonBuildInputs = with pkgs; [
           alsa-lib
           openssl
+          # nixpkgs' cargo setup hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1
+          # (Dec 2026), so rusqlite's bundled SQLite gives way to the system one.
+          sqlite
         ];
 
         # Cargo.lock contains four crates from the same pinned openvino-rs Git
