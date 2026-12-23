@@ -17,12 +17,24 @@ pub(crate) fn transcribe_file(
 ) -> anyhow::Result<()> {
     use hound::WavReader;
 
-    eprintln!("Loading audio file: {:?}", path);
+    // Progress goes to stdout as upstream prints it, except with --json,
+    // where stdout carries only the one JSON result (vendor consumers).
+    macro_rules! progress {
+        ($($arg:tt)*) => {
+            if json {
+                eprintln!($($arg)*);
+            } else {
+                println!($($arg)*);
+            }
+        };
+    }
+
+    progress!("Loading audio file: {:?}", path);
 
     let reader = WavReader::open(path)?;
     let spec = reader.spec();
 
-    eprintln!(
+    progress!(
         "Audio format: {} Hz, {} channel(s), {:?}",
         spec.sample_rate, spec.channels, spec.sample_format
     );
@@ -55,13 +67,13 @@ pub(crate) fn transcribe_file(
 
     // Resample to 16kHz if needed
     let final_samples = if spec.sample_rate != 16000 {
-        eprintln!("Resampling from {} Hz to 16000 Hz...", spec.sample_rate);
+        progress!("Resampling from {} Hz to 16000 Hz...", spec.sample_rate);
         voxtype::audio::resampler::resample_buffer(&mono_samples, spec.sample_rate, 16000)
     } else {
         mono_samples
     };
 
-    eprintln!(
+    progress!(
         "Processing {} samples ({:.2}s)...",
         final_samples.len(),
         final_samples.len() as f32 / 16000.0
@@ -95,16 +107,16 @@ pub(crate) fn transcribe_file(
         None
     });
     if let Some(vad) = vad {
-        println!("VAD backend: {:?}", vad.backend);
+        progress!("VAD backend: {:?}", vad.backend);
         match vad.detector.detect(&final_samples) {
             Ok(result) => {
-                eprintln!(
+                progress!(
                     "VAD: {:.2}s speech ({:.1}% of audio)",
                     result.speech_duration_secs,
                     result.speech_ratio * 100.0
                 );
                 if !result.has_speech {
-                    eprintln!("No speech detected, skipping transcription.");
+                    progress!("No speech detected, skipping transcription.");
                     write_transcript(config, "", json)?;
                     return Ok(());
                 }
