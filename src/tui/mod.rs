@@ -12,11 +12,16 @@ mod compositor_bindings;
 mod config_editor;
 mod engine;
 mod general;
+mod history_section;
+pub mod history_view;
 mod hotkey;
 mod meeting_section;
+#[cfg(unix)]
+pub mod meeting_watch;
 mod notifications_section;
 mod osd_section;
 mod output_section;
+mod schema_form;
 mod section;
 mod sidebar;
 mod text_section;
@@ -51,7 +56,7 @@ use std::time::Duration;
 use app::{Action, App};
 use section::Section;
 
-type Tui = Terminal<CrosstermBackend<Stdout>>;
+pub(crate) type Tui = Terminal<CrosstermBackend<Stdout>>;
 
 /// Entry point for the hidden `voxtype configure --probe-audio-devices`
 /// flag: print detected input devices and exit. See
@@ -82,14 +87,14 @@ pub fn run(
     Ok(())
 }
 
-fn enter_terminal() -> anyhow::Result<Tui> {
+pub(crate) fn enter_terminal() -> anyhow::Result<Tui> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     Ok(Terminal::new(CrosstermBackend::new(stdout))?)
 }
 
-fn leave_terminal(terminal: &mut Tui) -> anyhow::Result<()> {
+pub(crate) fn leave_terminal(terminal: &mut Tui) -> anyhow::Result<()> {
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -252,6 +257,10 @@ fn run_setup_model(engine: &str, model: &str) -> Result<(), String> {
 /// model download so the changes take effect immediately. Logs the outcome
 /// to the General switch-outcome banner so the user sees it on next focus.
 fn restart_voxtype_daemon(app: &mut App) {
+    if let Err(error) = validate_saved_selection_for_restart() {
+        eprintln!("Not restarting voxtype: {error}");
+        return;
+    }
     let _ = std::process::Command::new("systemctl")
         .args(["--user", "restart", "voxtype"])
         .status();
@@ -273,11 +282,20 @@ fn restart_if_config_newer(app: &App) -> bool {
         app::config_file_mtime(),
     );
     if restart {
+        if let Err(error) = validate_saved_selection_for_restart() {
+            eprintln!("Not restarting voxtype: {error}");
+            return false;
+        }
         let _ = std::process::Command::new("systemctl")
             .args(["--user", "restart", "voxtype"])
             .status();
     }
     restart
+}
+
+fn validate_saved_selection_for_restart() -> Result<(), String> {
+    let path = config_editor::tui_config_path().ok_or("Cannot determine config path")?;
+    crate::model_selection::validate_saved_for_restart(&path)
 }
 
 /// Routes keypresses while the save-on-exit prompt is showing.
@@ -421,6 +439,7 @@ fn handle_section_key(app: &mut App, key: KeyEvent) -> Action {
         Section::Text => text_section::handle_key(app, key),
         Section::Vad => vad_section::handle_key(app, key),
         Section::Meeting => meeting_section::handle_key(app, key),
+        Section::History => history_section::handle_key(app, key),
         Section::Notifications => notifications_section::handle_key(app, key),
         Section::Osd => osd_section::handle_key(app, key),
         Section::Waybar => waybar_section::handle_key(app, key),
@@ -649,7 +668,13 @@ fn render_variant_mismatch_banner(f: &mut Frame, area: Rect, app: &App) {
     ]);
 
     let line2 = match &m.remediation {
-        Remediation::SwitchToVariant { target } => Line::from(vec![
+        Remediation::SwitchToVariant { target: None } => Line::from(vec![Span::styled(
+            "   No prebuilt variant with this engine runs on this CPU (it lacks AVX2)",
+            dim,
+        )]),
+        Remediation::SwitchToVariant {
+            target: Some(target),
+        } => Line::from(vec![
             Span::styled("   Fix: press ", dim),
             Span::styled("F2", warn),
             Span::styled(" to open the variant picker, or run ", dim),
@@ -706,6 +731,7 @@ fn render_section(f: &mut Frame, area: Rect, app: &App) {
         Section::Text => text_section::render(f, area, app),
         Section::Vad => vad_section::render(f, area, app),
         Section::Meeting => meeting_section::render(f, area, app),
+        Section::History => history_section::render(f, area, app),
         Section::Notifications => notifications_section::render(f, area, app),
         Section::Osd => osd_section::render(f, area, app),
         Section::Waybar => waybar_section::render(f, area, app),

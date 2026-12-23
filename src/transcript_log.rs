@@ -1,8 +1,10 @@
-//! Transcript history: append-only JSONL at
+//! Vendor transcript log: append-only JSONL at
 //! `$XDG_DATA_HOME/voxtype/history.jsonl` (usually
 //! `~/.local/share/voxtype/history.jsonl`). The daemon appends one entry per
-//! delivered dictation; `voxtype history` reads it back. Failures are
-//! logged, never fatal — history must not break dictation.
+//! delivered dictation; nix-config's `voxtype-paste-last` replays the last
+//! line. This is independent of upstream's opt-in `[history]` store
+//! (`$XDG_DATA_HOME/voxtype/history/`, read by `voxtype history`).
+//! Failures are logged, never fatal — the log must not break dictation.
 
 use serde::{Deserialize, Serialize};
 use std::io::Write;

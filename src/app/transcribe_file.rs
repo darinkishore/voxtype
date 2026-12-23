@@ -90,8 +90,13 @@ pub(crate) fn transcribe_file(
     }
 
     // Run VAD if enabled
-    if let Ok(Some(vad)) = vad::create_vad(config) {
-        match vad.detect(&final_samples) {
+    let vad = vad::create_vad(config).unwrap_or_else(|e| {
+        eprintln!("{}", vad::unavailable_notice(&config.vad, &e).1);
+        None
+    });
+    if let Some(vad) = vad {
+        println!("VAD backend: {:?}", vad.backend);
+        match vad.detector.detect(&final_samples) {
             Ok(result) => {
                 eprintln!(
                     "VAD: {:.2}s speech ({:.1}% of audio)",
@@ -145,7 +150,7 @@ fn write_transcript(config: &config::Config, text: &str, json: bool) -> anyhow::
 /// shipped without this, so a config that worked for dictation silently
 /// did nothing here (#581).
 fn process_transcript(config: &config::Config, text: &str) -> String {
-    voxtype::text::TextProcessor::new_for_language(&config.text, config.active_language())
+    voxtype::text::TextProcessor::new_for_config(&config.text, config.text_language(), config)
         .process(text)
 }
 

@@ -51,6 +51,7 @@
 //! work as if the daemon had just started. That's an acceptable trade-off
 //! since the alternative is a permanently broken socket.
 
+use super::input_guard::DeadInputGuard;
 use crate::config::Config;
 use std::io;
 use std::path::PathBuf;
@@ -556,7 +557,12 @@ pub struct SpeechTracker {
 }
 
 struct SpeechTrackerInner {
-    last_speech_at: Instant,
+    /// `None` until the first frame arrives, so the silence clock starts
+    /// with the audio rather than with the session. Opening a suspended
+    /// source can take seconds (PipeWire wakes the device first), and
+    /// counting that wait as silence auto-stopped the session before the
+    /// mic had captured anything.
+    last_speech_at: Option<Instant>,
     consecutive_loud: u32,
 }
 
@@ -571,7 +577,7 @@ impl SpeechTracker {
     pub fn new(threshold_dbfs: f32) -> Self {
         Self {
             inner: Arc::new(Mutex::new(SpeechTrackerInner {
-                last_speech_at: Instant::now(),
+                last_speech_at: None,
                 consecutive_loud: 0,
             })),
             threshold_dbfs,
@@ -585,20 +591,27 @@ impl SpeechTracker {
     /// from ever accumulating.
     pub async fn observe(&self, peak_dbfs: f32) {
         let mut inner = self.inner.lock().await;
+        if inner.last_speech_at.is_none() {
+            inner.last_speech_at = Some(Instant::now());
+        }
         if peak_dbfs >= self.threshold_dbfs {
             inner.consecutive_loud += 1;
             if inner.consecutive_loud >= SPEECH_BURST_FRAMES {
-                inner.last_speech_at = Instant::now();
+                inner.last_speech_at = Some(Instant::now());
             }
         } else {
             inner.consecutive_loud = 0;
         }
     }
 
-    /// Time elapsed since the last speech burst (or since construction, if
-    /// none has arrived yet).
+    /// Time elapsed since the last speech burst, or since the first frame
+    /// if none has arrived yet. Zero while no audio has been captured.
     pub async fn silence_elapsed(&self) -> Duration {
-        self.inner.lock().await.last_speech_at.elapsed()
+        self.inner
+            .lock()
+            .await
+            .last_speech_at
+            .map_or(Duration::ZERO, |at| at.elapsed())
     }
 }
 
@@ -615,67 +628,93 @@ pub fn spawn_emitter(
     spawn_emitter_with_streaming_tap(chunk_rx, sink, None, None)
 }
 
-/// Like [`spawn_emitter`] but also forwards every chunk to an optional
-/// `streaming_tx` (used by the streaming transcription pipeline to feed
-/// audio into a backend without disturbing the OSD level emitter) and
-/// updates an optional [`SpeechTracker`] from each bucketed frame's peak
-/// level (used for silence-based auto-stop).
+/// Like [`spawn_emitter`] but also forwards chunks to a streaming backend and
+/// updates an optional silence tracker.
 ///
 /// When `streaming_tx` is `Some`, audio delivery waits for queue capacity.
 /// Visualizer frames remain best-effort; transcription audio must not be
-/// discarded just because its consumer is briefly slow. A closed backend
-/// ends the forwarder. With no tap, behavior matches [`spawn_emitter`].
+/// discarded just because its consumer is briefly slow (vendor fix).
 pub fn spawn_emitter_with_streaming_tap(
-    mut chunk_rx: mpsc::Receiver<Vec<f32>>,
+    chunk_rx: mpsc::Receiver<Vec<f32>>,
     sink: FrameSink,
     streaming_tx: Option<mpsc::Sender<Vec<f32>>>,
     speech_tracker: Option<SpeechTracker>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_chunk_pump(chunk_rx, Some(sink), streaming_tx, speech_tracker, None)
+}
+
+/// Like [`spawn_emitter_with_streaming_tap`] without an OSD frame sink.
+pub fn spawn_silence_tracker(
+    chunk_rx: mpsc::Receiver<Vec<f32>>,
+    speech_tracker: SpeechTracker,
+) -> tokio::task::JoinHandle<()> {
+    spawn_chunk_pump(chunk_rx, None, None, Some(speech_tracker), None)
+}
+
+/// Whether a capture stream has a consumer that must drain it.
+pub(crate) const fn needs_chunk_pump(
+    has_sink: bool,
+    has_speech_tracker: bool,
+    has_dead_input_guard: bool,
+) -> bool {
+    has_sink || has_speech_tracker || has_dead_input_guard
+}
+
+/// Drain a capture chunk stream and feed each configured consumer: level
+/// frames to `sink`, frame peaks to `speech_tracker`, raw chunks to the
+/// dead-input `guard` and to `streaming_tx`.
+///
+/// Chunks are bucketed into frames only when `sink` or `speech_tracker`
+/// needs them. A `streaming_tx` send waits for queue capacity: transcription
+/// audio is never dropped because the backend is briefly slow (vendor fix).
+/// A closed streaming receiver ends the pump, as with the vendor forwarder.
+/// When the guard is the only consumer, the task ends as soon as it reaches
+/// a verdict.
+pub fn spawn_chunk_pump(
+    mut chunk_rx: mpsc::Receiver<Vec<f32>>,
+    sink: Option<FrameSink>,
+    streaming_tx: Option<mpsc::Sender<Vec<f32>>>,
+    speech_tracker: Option<SpeechTracker>,
+    mut guard: Option<DeadInputGuard>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut bucketer = LevelBucketer::new();
-        // Reusable scratch buffer for emitted frames per chunk.
-        // 4 frames is plenty for typical 10–40 ms chunks; we'll grow if needed.
-        let mut out: Vec<AudioFrame> = Vec::with_capacity(8);
+        let mut frames =
+            (sink.is_some() || speech_tracker.is_some()).then(|| Vec::with_capacity(8));
 
         while let Some(chunk) = chunk_rx.recv().await {
-            out.clear();
-            bucketer.push(&chunk, &mut out);
-            for frame in out.drain(..) {
-                if let Some(tracker) = &speech_tracker {
-                    tracker.observe(frame.peak_dbfs).await;
+            if let Some(active_guard) = guard.as_mut() {
+                if active_guard.observe(&chunk) {
+                    guard = None;
                 }
-                sink.publish(frame);
+            }
+            if guard.is_none() && frames.is_none() && streaming_tx.is_none() {
+                break;
             }
 
-            if let Some(ref tx) = streaming_tx {
+            if let Some(frames) = frames.as_mut() {
+                frames.clear();
+                bucketer.push(&chunk, frames);
+                for frame in frames.drain(..) {
+                    if let Some(tracker) = &speech_tracker {
+                        tracker.observe(frame.peak_dbfs).await;
+                    }
+                    if let Some(sink) = &sink {
+                        sink.publish(frame);
+                    }
+                }
+            }
+
+            if let Some(tx) = &streaming_tx {
                 if tx.send(chunk).await.is_err() {
+                    // A closed backend ends the pump so stop never waits
+                    // on a capture sender that is still alive.
+                    tracing::trace!("streaming sample tap closed; ending pump");
                     break;
                 }
             }
         }
-        tracing::trace!("Audio level emitter task ended");
-    })
-}
-
-/// Like [`spawn_emitter_with_streaming_tap`] but with no `FrameSink` to
-/// publish to — for silence tracking on a recording that has no OSD level
-/// hub running (OSD disabled or bind failed). Buckets samples purely to
-/// feed `speech_tracker`; frames are computed and discarded otherwise.
-pub fn spawn_silence_tracker(
-    mut chunk_rx: mpsc::Receiver<Vec<f32>>,
-    speech_tracker: SpeechTracker,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut bucketer = LevelBucketer::new();
-        let mut out: Vec<AudioFrame> = Vec::with_capacity(8);
-        while let Some(chunk) = chunk_rx.recv().await {
-            out.clear();
-            bucketer.push(&chunk, &mut out);
-            for frame in out.drain(..) {
-                speech_tracker.observe(frame.peak_dbfs).await;
-            }
-        }
-        tracing::trace!("Silence-tracking-only emitter task ended");
+        tracing::trace!("Audio chunk pump task ended");
     })
 }
 
@@ -729,6 +768,14 @@ mod tests {
 
     pub(super) fn should_panic_now() -> bool {
         ACCEPT_PANIC_NEXT.swap(false, Ordering::SeqCst)
+    }
+
+    #[test]
+    fn chunk_pump_is_required_for_each_consumer() {
+        assert!(!needs_chunk_pump(false, false, false));
+        assert!(needs_chunk_pump(true, false, false));
+        assert!(needs_chunk_pump(false, true, false));
+        assert!(needs_chunk_pump(false, false, true));
     }
 
     fn arm_global_panic() {
@@ -1042,5 +1089,29 @@ mod tests {
         });
 
         hub.cleanup();
+    }
+
+    #[tokio::test]
+    async fn speech_tracker_silence_clock_waits_for_first_frame() {
+        let tracker = SpeechTracker::new(-20.0);
+        // Device still opening: no frame yet, so no silence is counted.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(tracker.silence_elapsed().await, Duration::ZERO);
+
+        // First (quiet) frame starts the clock.
+        tracker.observe(-60.0).await;
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(tracker.silence_elapsed().await >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn speech_tracker_burst_resets_silence_clock() {
+        let tracker = SpeechTracker::new(-20.0);
+        tracker.observe(-60.0).await;
+        std::thread::sleep(Duration::from_millis(40));
+        for _ in 0..SPEECH_BURST_FRAMES {
+            tracker.observe(-6.0).await;
+        }
+        assert!(tracker.silence_elapsed().await < Duration::from_millis(40));
     }
 }

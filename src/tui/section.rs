@@ -10,6 +10,7 @@ pub enum Section {
     Text,
     Vad,
     Meeting,
+    History,
     Notifications,
     Osd,
     Waybar,
@@ -26,6 +27,7 @@ impl Section {
         Section::Text,
         Section::Vad,
         Section::Meeting,
+        Section::History,
         Section::Notifications,
         Section::Osd,
         Section::Waybar,
@@ -39,12 +41,13 @@ impl Section {
             Section::Hotkey => "Hotkey",
             Section::Audio => "Audio",
             Section::Output => "Output",
-            Section::Text => "Text",
+            Section::Text => "Text Cleanup",
             Section::Vad => "VAD",
             Section::Meeting => "Meeting",
+            Section::History => "History",
             Section::Notifications => "Notifications",
             Section::Osd => "OSD",
-            Section::Waybar => "Waybar",
+            Section::Waybar => "Status",
             Section::Advanced => "Advanced",
         }
     }
@@ -58,13 +61,29 @@ impl Section {
             Section::Hotkey => "Push-to-talk key, mode, modifier, cancel key",
             Section::Audio => "Input device, max duration, feedback, MPRIS",
             Section::Output => "Mode, driver order, post-processing, profiles",
-            Section::Text => "Spoken punctuation, replacements",
+            Section::Text => "Deterministic cleanup, optional LARD model, replacements",
             Section::Vad => "Silero VAD, energy thresholds, eager processing",
-            Section::Meeting => "Meeting mode: audio source, diarization, summary",
+            Section::Meeting => "Meeting mode, call detection, audio, speakers, summary",
+            Section::History => "Dictation history, pause, retention and focused-app privacy",
             Section::Notifications => "Desktop notifications and expire times",
             Section::Osd => "Floating waveform OSD: frontend, position, size, opacity",
-            Section::Waybar => "Status integration: icon theme, overrides",
+            Section::Waybar => "Native Linux tray, Waybar icon theme and overrides",
             Section::Advanced => "GPU isolation, flash attention, on-demand loading",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Section;
+
+    #[test]
+    fn history_configurator_has_a_discoverable_section() {
+        assert!(
+            Section::ALL
+                .iter()
+                .any(|section| section.label() == "History"),
+            "History collection/privacy settings need their own configurator page"
+        );
     }
 }
