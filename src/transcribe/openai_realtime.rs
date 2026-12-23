@@ -600,9 +600,16 @@ impl Reconciler {
         // version.
         if !was_active && !typed_partial.is_empty() {
             if typed_partial != transcript {
+                // Lengths at info; the user's words only at debug.
                 tracing::info!(
                     "OpenAI Realtime: keeping as-typed text for out-of-order completion \
-                     of item {} (typed {:?}, final {:?})",
+                     of item {} (typed {} chars, final {} chars)",
+                    item_id,
+                    typed_partial.chars().count(),
+                    transcript.chars().count(),
+                );
+                tracing::debug!(
+                    "OpenAI Realtime: item {} typed {:?}, final {:?}",
                     item_id,
                     typed_partial,
                     transcript,
@@ -1102,7 +1109,14 @@ async fn run_streaming_attempt(
                 let parsed: serde_json::Value = match serde_json::from_str(&text) {
                     Ok(p) => p,
                     Err(e) => {
-                        tracing::warn!("OpenAI Realtime: unparseable message ({}): {}", e, text);
+                        // The body can carry transcript text: length at warn,
+                        // body at debug (wire target).
+                        tracing::warn!(
+                            "OpenAI Realtime: unparseable message ({}): {} bytes",
+                            e,
+                            text.len()
+                        );
+                        tracing::debug!(target: "voxtype::openai_realtime::wire", "unparseable <- {}", text);
                         continue;
                     }
                 };
