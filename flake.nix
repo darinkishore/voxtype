@@ -146,7 +146,7 @@
 
         # Wrap an ONNX package with runtime dependencies and ORT_DYLIB_PATH
         # ONNX engines need ONNX Runtime at runtime for inference
-        libExt = if pkgs.stdenv.isDarwin then "dylib" else "so";
+        libExt = if pkgs.stdenv.hostPlatform.isDarwin then "dylib" else "so";
         wrapOnnx = { onnxruntime ? pkgs.onnxruntime, pkg, extraWrapperArgs ? "" }: pkgs.symlinkJoin {
           name = "${pkg.pname or "voxtype"}-wrapped-${pkg.version}";
           paths = [ pkg ];
@@ -582,7 +582,7 @@
           default = wrapVoxtype (mkVoxtypeUnwrapped {});
           vulkan = wrapVoxtype vulkanUnwrapped;
           rocm = wrapVoxtype rocmUnwrapped;
-          openai-realtime = wrapVoxtypeWith (pkgs.lib.optionals pkgs.stdenv.isLinux [ alignment ]) openaiRealtimeUnwrapped;
+          openai-realtime = wrapVoxtypeWith (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ alignment ]) openaiRealtimeUnwrapped;
           alignment = alignment;
 
           # ONNX variants (all ONNX engines: Parakeet, Moonshine, SenseVoice,
