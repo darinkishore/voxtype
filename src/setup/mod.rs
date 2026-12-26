@@ -15,7 +15,9 @@ pub mod accel;
 #[cfg(target_os = "macos")]
 pub mod app_bundle;
 pub mod binary;
+pub mod browser_extension;
 pub mod compositor;
+pub mod distro;
 pub mod dms;
 pub mod doctor;
 pub mod gpu;
@@ -36,6 +38,7 @@ pub mod parakeet;
 pub mod progress;
 pub mod punctuation;
 pub mod quickshell;
+pub mod remote;
 pub mod skill;
 pub mod systemd;
 pub mod vad;
@@ -88,6 +91,8 @@ pub struct OutputChainStatus {
     pub dotool: OutputToolStatus,
     /// Opt-in only, never in the default chain; reported when installed.
     pub xdotool: OutputToolStatus,
+    /// Opt-in only, never in the default chain; reported when installed.
+    pub kwtype: OutputToolStatus,
     pub ydotool: OutputToolStatus,
     pub ydotool_daemon: bool,
     pub wl_copy: OutputToolStatus,
@@ -113,15 +118,42 @@ pub fn get_voxtype_path() -> String {
         .unwrap_or_else(|_| "voxtype".to_string())
 }
 
+/// Return the `APPIMAGE` path only when the running executable actually lives
+/// inside the same AppImage's `APPDIR`, ignoring an inherited `APPIMAGE` from
+/// a parent AppImage such as an Electron editor's integrated terminal (#927).
+fn own_appimage_path(
+    appimage: Option<&str>,
+    appdir: Option<&str>,
+    current_exe: Option<&std::path::Path>,
+) -> Option<String> {
+    let appimage = appimage.filter(|s| !s.is_empty())?;
+    let appdir = std::path::Path::new(appdir.filter(|s| !s.is_empty())?);
+    let exe = current_exe?;
+    if exe.starts_with(appdir) {
+        return Some(appimage.to_string());
+    }
+    if let (Ok(canon_exe), Ok(canon_dir)) = (exe.canonicalize(), appdir.canonicalize()) {
+        if canon_exe.starts_with(&canon_dir) {
+            return Some(appimage.to_string());
+        }
+    }
+    None
+}
+
 /// Get the voxtype binary path for service files
 ///
 /// In tiered mode (DEB/RPM packages), returns /usr/bin/voxtype (the symlink)
 /// so backend switching only requires a service restart rather than regenerating
 /// the service file.
 pub fn get_voxtype_service_path() -> String {
-    // AppImage: use the .AppImage file path directly
-    // The APPIMAGE env var is set automatically by the AppImage runtime
-    if let Ok(appimage_path) = std::env::var("APPIMAGE") {
+    // AppImage: use the .AppImage file path only when voxtype itself is
+    // running from that AppImage (#927).
+    let appimage = std::env::var("APPIMAGE").ok();
+    let appdir = std::env::var("APPDIR").ok();
+    let exe = std::env::current_exe().ok();
+    if let Some(appimage_path) =
+        own_appimage_path(appimage.as_deref(), appdir.as_deref(), exe.as_deref())
+    {
         return appimage_path;
     }
 
@@ -236,6 +268,7 @@ const OUTPUT_CHAIN_TOOLS: &[&str] = &[
     "eitype",
     "dotool",
     "xdotool",
+    "kwtype",
     "ydotool",
     "wl-copy",
     "xclip",
@@ -343,6 +376,14 @@ pub fn build_output_chain(
         None
     };
 
+    // Check kwtype: it types through KWin, so only a Plasma Wayland session.
+    let kwtype_path = lookup("kwtype");
+    let kwtype_installed = kwtype_path.is_some();
+    let on_kde_wayland = crate::output::kwtype::is_kde_wayland();
+    let kwtype_available = kwtype_installed && on_kde_wayland;
+    let kwtype_note =
+        (kwtype_installed && !on_kde_wayland).then(|| "KDE Plasma Wayland only".to_string());
+
     // Check ydotool
     let ydotool_path = lookup("ydotool");
     let ydotool_installed = ydotool_path.is_some();
@@ -445,6 +486,13 @@ pub fn build_output_chain(
             path: xdotool_path,
             note: xdotool_note,
         },
+        kwtype: OutputToolStatus {
+            name: "kwtype",
+            installed: kwtype_installed,
+            available: kwtype_available,
+            path: kwtype_path,
+            note: kwtype_note,
+        },
         ydotool: OutputToolStatus {
             name: "ydotool",
             installed: ydotool_installed,
@@ -529,6 +577,7 @@ pub fn configured_primary_method(
             OutputDriver::Eitype => status.eitype.available,
             OutputDriver::Dotool => status.dotool.available,
             OutputDriver::Xdotool => status.xdotool.available,
+            OutputDriver::Kwtype => status.kwtype.available,
             OutputDriver::Ydotool => status.ydotool.available,
             OutputDriver::Clipboard => status.wl_copy.available,
             OutputDriver::Xclip => status.xclip.available,
@@ -593,6 +642,11 @@ pub fn print_output_chain_status(status: &OutputChainStatus) {
             print_tool_status(&status.xdotool, true);
         }
 
+        // kwtype: opt-in through driver_order, so shown only when installed.
+        if status.kwtype.installed {
+            print_tool_status(&status.kwtype, true);
+        }
+
         // ydotool
         if status.ydotool.installed {
             let daemon_status = if status.ydotool_daemon {
@@ -639,6 +693,7 @@ pub fn print_output_chain_status(status: &OutputChainStatus) {
             "eitype" => "eitype (libei, GNOME/KDE native)",
             "dotool" => "dotool (keyboard layouts via dotool_xkb_layout)",
             "xdotool" => "xdotool (X11 via XTEST)",
+            "kwtype" => "kwtype (KDE Plasma Wayland via KWin)",
             "ydotool" => "ydotool (CJK not supported)",
             "clipboard" => "clipboard (requires manual paste)",
             _ => method.as_str(),
@@ -1503,6 +1558,7 @@ mod tests {
             eitype: tool("eitype", false),
             dotool: tool("dotool", true),
             xdotool: tool("xdotool", false),
+            kwtype: tool("kwtype", false),
             ydotool: tool("ydotool", false),
             ydotool_daemon: false,
             wl_copy: tool("wl-copy", true),

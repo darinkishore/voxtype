@@ -29,6 +29,8 @@ pub struct RuntimeOsdStyle {
     pub style: String,
     pub palette: OsdPaletteSource,
     pub layout: OsdLayout,
+    /// Size multiplier for the host card; see `OsdConfig::card_scale`.
+    pub card_scale: f32,
     pub position: OsdPosition,
     pub margin_px: u32,
     pub top_margin: f32,
@@ -71,6 +73,12 @@ pub fn resolve_runtime_style(
         .as_ref()
         .and_then(|m| m.layout)
         .unwrap_or(osd.layout);
+    // Below 0.5 the strip layouts' fixed-size icon and padding no longer fit.
+    let card_scale = if osd.card_scale.is_finite() {
+        osd.card_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
     let frame = manifest
         .as_ref()
         .and_then(|m| m.frame.clone())
@@ -109,6 +117,7 @@ pub fn resolve_runtime_style(
         style: style_name,
         palette: palette_source,
         layout,
+        card_scale,
         position: osd.position,
         margin_px: osd.margin_px,
         top_margin: osd.top_margin,
@@ -214,8 +223,20 @@ fn write_style_file(path: &Path, json: &str) -> Result<(), VoxtypeError> {
     fs::rename(&tmp, path).map_err(write_err)
 }
 
+/// Environment variable that moves the OSD runtime files (the resolved style
+/// JSON) into a directory of the caller's choosing. `voxtype osd preview` sets
+/// it so a sample never overwrites the style file a live OSD is reading.
+pub const RUNTIME_DIR_ENV: &str = "VOXTYPE_OSD_RUNTIME_DIR";
+
 fn runtime_dir() -> PathBuf {
-    crate::config::Config::runtime_dir()
+    runtime_dir_from(std::env::var_os(RUNTIME_DIR_ENV))
+}
+
+fn runtime_dir_from(override_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match override_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::config::Config::runtime_dir(),
+    }
 }
 
 fn resolve_package_dir(
@@ -353,7 +374,7 @@ pub fn list_installed_styles() -> Vec<InstalledStyle> {
     list_installed_styles_in(&package_roots_with_system(Path::new(SYSTEM_PACKAGE_DIR)))
 }
 
-fn list_installed_styles_in(roots: &[PathBuf]) -> Vec<InstalledStyle> {
+pub(crate) fn list_installed_styles_in(roots: &[PathBuf]) -> Vec<InstalledStyle> {
     // "default" never resolves to a package (resolve_package_dir returns the
     // built-in renderer before searching), so a package dir named "default"
     // is unreachable and deliberately not listed.
@@ -474,6 +495,19 @@ mod tests {
     use super::*;
     use crate::osd::config::{OsdLayerKind, OsdPaletteSource};
     use tempfile::tempdir;
+
+    #[test]
+    fn runtime_dir_override_wins() {
+        let dir = runtime_dir_from(Some("/preview/dir".into()));
+        assert_eq!(dir, PathBuf::from("/preview/dir"));
+    }
+
+    #[test]
+    fn runtime_dir_without_override_is_the_daemon_runtime_dir() {
+        let daemon = crate::config::Config::runtime_dir();
+        assert_eq!(runtime_dir_from(None), daemon);
+        assert_eq!(runtime_dir_from(Some("".into())), daemon);
+    }
 
     #[test]
     fn default_style_has_no_package_and_uses_omarchy_palette() {
@@ -725,6 +759,84 @@ mod tests {
         );
         assert_eq!(style.frame.background, "none");
         assert_eq!(style.frame.border, "none");
+    }
+
+    #[test]
+    fn luddite_example_package_resolves_custom_qml_with_shell_chrome() {
+        let package_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages/luddite");
+        let qml_entry = package_dir.join("LudditeOsd.qml");
+
+        assert!(package_dir.join(PACKAGE_MANIFEST).is_file());
+        assert!(qml_entry.is_file());
+        assert!(package_dir.join("LudditeIcon.qml").is_file());
+        assert!(package_dir.join("LudditeEdge.qml").is_file());
+
+        let style_name = package_dir.to_string_lossy().to_string();
+        let style = resolve_runtime_style(&OsdConfig::default(), Some(&style_name)).unwrap();
+
+        assert_eq!(style.palette, OsdPaletteSource::Omarchy);
+        assert_eq!(style.layout, OsdLayout::Shell);
+        assert_eq!(style.custom_qml.as_deref(), Some(qml_entry.as_path()));
+        // The QML reads the popup chrome from the shell tokens, which only
+        // the shell layout resolves.
+        assert!(style.shell.is_some());
+    }
+
+    /// Packages copy examples/osd-packages to /usr/share/voxtype/osd, and
+    /// `voxtype configure`, the Omarchy panel and `voxtype info styles` all
+    /// list styles from that directory. Every shipped package must be listed
+    /// there with its description and resolve, or it cannot be picked.
+    #[test]
+    fn every_shipped_package_is_listed_and_resolves() {
+        let shipped = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages");
+        let styles = list_installed_styles_in(std::slice::from_ref(&shipped));
+
+        let mut dirs: Vec<String> = fs::read_dir(&shipped)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        let listed: Vec<&str> = styles.iter().skip(1).map(|s| s.name.as_str()).collect();
+        assert_eq!(listed, dirs, "every shipped directory must be a package");
+        assert!(listed.contains(&"luddite"));
+
+        for installed in styles.iter().skip(1) {
+            let dir = installed.dir.as_ref().unwrap();
+            assert!(
+                installed.description.is_some(),
+                "{}: the pickers show the manifest description",
+                installed.name
+            );
+            let manifest = load_manifest(dir).unwrap().unwrap();
+            assert_eq!(manifest.name, installed.name, "manifest name matches dir");
+            resolve_runtime_style(&OsdConfig::default(), Some(&dir.to_string_lossy()))
+                .unwrap_or_else(|e| panic!("{} does not resolve: {e}", installed.name));
+        }
+    }
+
+    #[test]
+    fn card_scale_is_clamped_and_non_finite_falls_back() {
+        for (input, expected) in [
+            (0.5, 0.5),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (10.0, 4.0),
+            (0.25, 0.5),
+        ] {
+            let cfg = OsdConfig {
+                card_scale: input,
+                ..OsdConfig::default()
+            };
+            let style = resolve_runtime_style(&cfg, None).unwrap();
+            assert!(
+                (style.card_scale - expected).abs() < 1e-6,
+                "{input} -> {}",
+                style.card_scale
+            );
+        }
     }
 
     #[test]

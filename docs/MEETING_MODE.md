@@ -36,6 +36,7 @@ Meeting mode provides continuous transcription for meetings, lectures, interview
   - [Exporting Transcripts](#exporting-transcripts)
   - [Sharing a Meeting](#sharing-a-meeting)
   - [Deleting Meetings](#deleting-meetings)
+  - [When Voxtype Restarts Mid-Meeting](#when-voxtype-restarts-mid-meeting)
   - [Recovering an Interrupted Meeting](#recovering-an-interrupted-meeting)
 - [Meeting Audio](#meeting-audio)
   - [Checking the Audio](#checking-the-audio)
@@ -378,14 +379,14 @@ voxtype config set meeting.show_view_on_start false
 
 On GNOME, KDE Plasma, Sway, X11 and other desktops without Quickshell, the meeting opens in an ordinary window, `voxtype-meetings-gtk4`, which you can move, resize and alt-tab to like any other. It opens by itself when a meeting starts (`show_view_on_start`, as above), and `voxtype meeting view` opens it or brings it forward. It shows the meeting as the Quickshell view's Transcript tab does:
 
-- the state, title and elapsed time, with **Pause**/**Resume** and **Stop** (which asks first) in the title bar, and a level meter for your microphone and the call while the daemon sends levels;
+- the state, title and elapsed time, with **Pause**/**Resume** and **Stop** (which asks first) in the title bar, and a level meter for your microphone and the call while the daemon sends levels. Click the title to rename the meeting (`voxtype meeting title`); a rename made elsewhere shows up at once. Once the daemon is done with a meeting, recording it and writing its summary, **Delete…** in the title bar deletes it (`voxtype meeting delete`, after asking);
 - the transcript, one colored line per utterance in the order it was spoken, following new lines until you scroll up (**Follow new lines** goes back). A corrected line is marked "(edited)", a moved line says who the diarizer gave it to ("(was Remote 1)"), highlighted lines are tinted, notes sit under their lines, deleted lines disappear, and while the meeting's audio plays (`voxtype meeting play`) the line being heard has a ▶;
-- a button per speaker that renames them (`voxtype meeting label`, once for each speaker merged under that name); **Move line to…** and **Note on line…** for the selected line; your **Notes** with **Save notes**; an **Ask** box whose answer streams in under it; and the **Summary** once it is written;
-- with no meeting running, **Start meeting** with an optional title, and your recent meetings. **Meetings** in the title bar goes back to that list.
+- a button per speaker that renames them (`voxtype meeting label`, once for each speaker merged under that name); **Move line to…** and **Note on line…** for the selected line; **Copy transcript**, which puts the whole transcript on the clipboard as `voxtype meeting export --format text --timestamps --speakers` writes it, and Ctrl+C for the selected line; once the meeting is over and its audio was kept, a button with the audio file (`mixed.opus`) that you drag into another app to hand it the file, and that opens the meeting's folder, with each side's track, when clicked; your **Notes** with **Save notes**; an **Ask** box whose answer streams in under it; and the **Summary** once it is written;
+- with no meeting running, **Start meeting** with an optional title, and your recent meetings, each with a delete button that asks first. **Meetings** in the title bar goes back to that list.
 
 The window has no waveform: the waveform, and with it the bars in each speaker's colour and the transcript following the audio, is in the Quickshell view only.
 
-A past meeting opened from the list is read-only: its transcript, speakers and notes, and its summary as saved in `summary.md`. Ask still works on it. To fix a past meeting, use the `voxtype meeting` commands, the Quickshell view or `voxtype meeting watch`. A meeting that starts while you are reading one takes over the window.
+A past meeting opened from the list is read-only: its transcript, speakers and notes, and its summary as saved in `summary.md`. Ask and Copy transcript still work on it, and its title can still be changed and the meeting deleted. To fix the rest of a past meeting, use the `voxtype meeting` commands, the Quickshell view or `voxtype meeting watch`. A meeting that starts while you are reading one takes over the window.
 
 Every button runs the matching `voxtype meeting` command, so it behaves as the command line does. A second `voxtype meeting view` brings the open window forward instead of opening another. A window the daemon opened at the start of a meeting closes if the daemon is stopped or restarted (it runs as part of the voxtype service); one you opened yourself reconnects.
 
@@ -669,7 +670,7 @@ Every meeting then shows your side as "Pete": the live view, exports, `transcrip
 
 ### Naming Speakers from the Title
 
-A two-person meeting usually says who is in it: "Pete <> Andrew standup", "Andrew <> Pete Standup", "Pete / Chris", "Pete x Chris", "Pete & Chris", "Pete and Chris 1:1", "1:1 Pete/Chris" or "Chris - Pete sync". When a meeting's title reads like that, voxtype names the speakers for you. The side of the title that is you names your microphone, and the other side names every remote voice. In a 1:1 every remote voice is the same person, so this also tidies up a diarizer that heard one person as `Remote 1`, `Remote 2` and `Remote 3`.
+A two-person meeting usually says who is in it: "Pete <> Andrew standup", "Andrew <> Pete Standup", "Pete / Chris", "Pete x Chris", "Pete & Chris", "Pete and Chris 1:1", "1:1 Pete/Chris" or "Chris - Pete sync". When a meeting's title reads like that, voxtype names the speakers for you. The side of the title that is you names your microphone, and the other side names every remote voice. In a 1:1 every remote voice is the same person, so the remote side is kept as one speaker: a diarizer that would hear one person as `Remote 1`, `Remote 2` and `Remote 3` puts every remote line on one of them, and speakers it already split are merged back. This only happens while nobody else is seen talking, and not once you name a remote speaker someone else.
 
 You are recognized by [your name](#your-name) (`meeting.my_name`) when it is set, and otherwise, or as well, by your account's full name (the GECOS field, as `getent passwd $USER` shows it). Matching ignores case, and a first name is enough: an account named "Pete Jackson" matches a title that says "Pete". Your microphone is labelled with `my_name` when it is set, and otherwise with your full name.
 
@@ -696,6 +697,62 @@ To turn this off:
 ```bash
 voxtype config set meeting.auto_label_from_title false
 ```
+
+### Naming Speakers from the Browser
+
+When the call runs in a browser (Zoom on the web, or Google Meet), the voxtype browser extension can tell voxtype who the call shows as talking, and voxtype names the remote lines as they are transcribed. The diarizer only hears voices, so it can split one person into `Remote 1` and `Remote 3`, or put a dozen people into one `Remote 2`. The call knows everyone's name and lights the tile of whoever is talking; voxtype lines that indicator up with the lines it transcribed.
+
+Set it up once:
+
+```bash
+voxtype setup browser-extension            # every Chromium-family browser with a profile
+voxtype setup browser-extension --browser chrome
+voxtype setup browser-extension --status   # what is set up, and whether events have arrived
+```
+
+This writes the small manifest Chrome, Chromium, Brave, Edge and Vivaldi need to let the extension reach voxtype, and prints where to get the extension. Restart the browser if it was open. Then join the call in the browser and start a meeting as usual. `voxtype meeting status` has a line saying whether the extension is sending events:
+
+```
+Speaker names: connected to zoom-web, last event 4s ago; 3 people named
+```
+
+How lines get their names:
+
+- Each remote line is judged once, when its chunk is transcribed. A line of at least 1.5 seconds gets a name when one person was lit for at least 70% of it and three times as long as anyone else. Shorter or unclear lines keep their speaker's name.
+- Each remote speaker also gets a name once the indicator clearly agrees with it over everything heard so far. That name can change as the meeting goes on and the evidence grows.
+- A line moves away from its speaker's name only when the call switched to the other person around that line. A call that keeps one person's tile lit while someone else talks (a pinned video, a screen share) never moves anyone's lines.
+- While a video is pinned or a screen is shared, the big frame can stay on one person whoever talks, so a single line is named only from an indicator that still follows the voice: Zoom's participants pane, or the speaking mark on the thumbnails beside the shared screen. The extension says which events those are. Everything else seen during the share still counts towards naming a whole remote speaker, with less weight.
+- You are never named after yourself. The extension marks your own tile, and your `my_name` and account name are excluded too.
+- Lines moved to a person show where the diarizer had them, as `(was Remote 2)`, the same as a line you moved by hand.
+
+What you do always wins. A speaker you named with `voxtype meeting label` keeps that name, and a line you moved with `voxtype meeting reassign` (or gave back with `--reset`) stays where you put it. Renaming a person the browser named, as in `voxtype meeting label latest Ana "Ana Smith"`, carries the new name to every speaker and line the browser gives to Ana for the rest of the meeting.
+
+The browser's names outrank [names from the title](#naming-speakers-from-the-title). Once the call shows more than one other person talking, the title's name for every remote voice is taken back, because a title like "Pete <> Andrew" describes a two-person call; your own side keeps the title's name.
+
+#### A 1:1 from the participant list
+
+During a screen share the call keeps the shared screen in the big frame. The extension reads the thumbnails beside it, but when the call shows no one else, or marks the speaker in a way the extension does not recognize, the indicator names no one for a call that is one long share. The extension still reports everyone the call shows. When that is you and one other person for at least a minute, and for most of the call, voxtype treats the call as a 1:1 with that person, as a two-person title does:
+
+- Every remote speaker the indicator left unnamed is named after the other person, whatever the meeting's title says. If the title names someone else, the call's list wins, and the log says so.
+- The remote side is kept as one speaker, as for a [1:1 title](#naming-speakers-from-the-title).
+- A name shown for a few seconds (Zoom briefly shows names that are not participants) does not count. Someone who stays 20 seconds, or a minute in all, has joined: from then on the call is not a 1:1. Remote speakers heard before they joined keep the name, and remote lines after it go back to the diarizer's speakers.
+- Your own side is never named after the other person, and neither is a speaker heard mostly on your microphone. You are recognized in the list by the extension's own mark, your `my_name`, or your account's full name; if voxtype cannot tell which entry is you, it reads nothing from the list.
+
+In order of precedence: names you give, then lines the indicator named, then speakers the indicator named, then the 1:1 from the participant list, then the title. `voxtype meeting retranscribe` uses the participant list kept with the meeting the same way. Meetings recorded before this kept no participant list, so they are named only from the title and indicator.
+
+The events are kept with the meeting (`speaker-events.json` in its folder), so `voxtype meeting retranscribe` names the new transcript's lines from them again, keeping your own names and moves. While the meeting records they are appended to `speaker-events.ndjson` in the same folder as they arrive, so a meeting that never stopped cleanly (the daemon crashed or was killed) can still be named again by `meeting retranscribe`.
+
+Reloading the call page, or opening the call in a new tab, does not lose the names: voxtype follows the call by its Zoom meeting ID or Meet code, not by the tab. If two different calls send events during one recording, the one where people were seen talking more is used.
+
+Without the extension nothing is read and nothing changes. To turn it off, or to point voxtype at another event file:
+
+```bash
+voxtype config set meeting.speaker_names off
+voxtype meeting start --speaker-names off          # this meeting only
+voxtype config set meeting.speaker_events_path ~/meeting-speakers.ndjson
+```
+
+Names stay on your machine. The extension has no network access of its own: it hands what it sees to `voxtype meeting speaker-host`, which appends it to `meeting-speakers.ndjson` in voxtype's runtime directory (`$XDG_RUNTIME_DIR/voxtype/`, readable only by you and gone at logout).
 
 ### Searching Meetings
 
@@ -897,6 +954,36 @@ voxtype meeting delete <meeting-id> --force
 
 Permanently deletes the meeting: its record, its folder and everything in it, audio included. Without `--force` it refuses and deletes nothing.
 
+In the [meeting window](#without-quickshell-the-meeting-window) on desktops without Quickshell, each meeting in the list has a delete button, and an open meeting has **Delete…** in its title bar. Both ask first. A meeting that is still recording, finishing or being summarized cannot be deleted there.
+
+### When Voxtype Restarts Mid-Meeting
+
+If the daemon crashes or is killed while a meeting records, systemd starts it
+again within a second, and the new daemon carries the meeting on: the same
+meeting, the same speaker names (`Remote 2` stays `Remote 2`), and the
+timeline picking up where it stopped. A notification says so, and the
+transcript marks the spot ("Recording interrupted: voxtype restarted and
+about 2 s of audio is missing here"). Only the second or two the restart
+took is lost. The audio not transcribed yet when it crashed (the chunk being
+recorded and any chunks still waiting for the transcription engine) is kept in
+`$XDG_RUNTIME_DIR/voxtype/meeting-spool/` (memory only, readable by you
+alone, deleted when the meeting stops) and transcribed first.
+
+This happens only when all of these hold; otherwise the meeting is left for
+recovery as below:
+
+- the meeting was recording, not paused;
+- the daemon died on its own (a crash, `kill -9`, the OOM killer), not
+  through `systemctl --user stop` or `meeting stop`, which end the meeting;
+- the new daemon started within two minutes.
+
+With `retain_audio` on, the audio after the restart goes into a new set of
+files beside the first, `mic.part2.opus`, `loopback.part2.opus` and
+`mixed.part2.opus` (`part3` after a second restart). `meeting play`,
+`meeting waveform`, `meeting retranscribe` and `meeting recover` join the
+parts on the meeting's timeline, so a timestamp still points at the same
+moment.
+
 ### Recovering an Interrupted Meeting
 
 A meeting is saved while it records: the transcript after every chunk, and the audio as it arrives when `retain_audio` is on. If the daemon crashes, is killed, or the computer loses power mid-meeting, all of that is still in the meeting's folder, but the meeting never ends: it has no end time, no summary, and `post_meeting_command` never ran. The next time the daemon starts it marks such meetings `interrupted`, the meeting view offers to finish them, and a notification says "A meeting didn't finish". For one meeting it has a **Finish** button, which finishes it as below, and an **Open** button for the meeting view; for several, **Open**. It comes once per meeting, not on every restart, and follows [`status_notifications`](CONFIGURATION.md#status_notifications): by default it is skipped while the meeting view is on screen, since the view shows the same.
@@ -943,7 +1030,7 @@ With `retain_audio = true` the meeting folder also keeps the meeting's audio, as
 - `loopback.opus`: the other side, from the loopback device. A meeting recorded without loopback has no loopback file.
 - `mixed.opus`: the two summed, for listening back.
 
-The three files are the same length and start when the meeting starts, so a transcript timestamp is the same moment in each. Time spent paused is left out of both the audio and the transcript.
+The three files are the same length and start when the meeting starts, so a transcript timestamp is the same moment in each. A meeting carried on after a restart continues in `mic.part2.opus` and so on (see [When Voxtype Restarts Mid-Meeting](#when-voxtype-restarts-mid-meeting)). Time spent paused is left out of both the audio and the transcript.
 
 Audio goes to disk chunk by chunk as the meeting records (every `chunk_duration_secs`, 30 seconds by default), not at the end. If voxtype crashes mid-meeting, the files keep everything up to the last chunk handed over before the crash and play as they are; the next daemon start marks the meeting completed in `meeting.json`.
 
@@ -1368,7 +1455,7 @@ Speaker diarization identifies who said what in the transcript.
 # Enable speaker diarization (default: true)
 enabled = true
 
-# Backend: "simple", "ml", "hybrid", or "subprocess" (default: "simple")
+# Backend: "simple", "ml" or "hybrid" (default: "simple")
 backend = "simple"
 
 # Maximum speakers to detect (default: 10)
@@ -1380,7 +1467,7 @@ max_speakers = 10
 - **simple**: Uses audio source (mic vs loopback) to attribute speech as "You" or "Remote". No ML model needed.
 - **ml**: Uses ONNX-based speaker embeddings (ECAPA-TDNN) to identify individual remote speakers. The model is downloaded automatically on first use. **Experimental:** speaker clustering works best with longer speech segments; short segments may produce too many unique speaker IDs.
 - **hybrid**: Your microphone is always `You`, and speaker clustering runs only over the system audio to tell the remote participants apart. A call with one remote voice shows `Remote`, as with `simple`. When a second voice speaks, the first becomes `Remote 1` (in segments already saved and on the live meeting socket, and any name you gave `Remote` moves with it) and the new one `Remote 2`. Because the microphone is never clustered, your own voice cannot be split into several speakers and echo of the call on your microphone cannot turn into a speaker. Needs the same `ml-diarization` feature and ECAPA-TDNN model as `ml`; without them it falls back to `simple` and logs a warning.
-- **subprocess**: Same as `ml` but runs in a separate process for memory isolation.
+- **subprocess** (removed): this backend never ran speaker clustering. A config that still names it gets `simple` labels and a notice to switch to `hybrid` or `ml`.
 
 For most users, `simple` is sufficient. Use `hybrid` if you need to distinguish between multiple remote participants on a call, and `ml` for a recording where everyone is in the same room on one microphone.
 

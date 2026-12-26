@@ -11,13 +11,18 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        # Separate pkgs instance with allowUnfree for CUDA-dependent packages.
+        # Separate pkgs instance for CUDA-dependent packages.
         # legacyPackages doesn't support config overrides, so consumer flakes
         # can't pass allowUnfree=true through. CUDA has a non-free license
         # (CUDA EULA) that requires this. See: https://github.com/peteonrails/voxtype/issues/135
-        pkgsUnfree = import nixpkgs {
+        # Enabling CUDA globally also matches the NixOS-CUDA binary cache's
+        # package set (including CUDA-sensitive dependencies like OpenVINO).
+        pkgsCuda = import nixpkgs {
           inherit system;
-          config.allowUnfree = true;
+          config = {
+            allowUnfree = true;
+            cudaSupport = true;
+          };
         };
 
         # Common build inputs for all variants
@@ -32,8 +37,6 @@
         commonBuildInputs = with pkgs; [
           alsa-lib
           openssl
-          # nixpkgs' cargo setup hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-          # (Dec 2026), so rusqlite's bundled SQLite gives way to the system one.
           sqlite
         ];
 
@@ -47,6 +50,11 @@
             "openvino-genai-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
             "openvino-genai-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
             "openvino-sys-0.11.0" = "sha256-nQWeHNdLlRk+owh3B6VpArAG2dr66HeBI2RHfDhyvvU=";
+            "voxasr-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+            "voxasr-arm-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+            "voxasr-core-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+            "voxasr-vk-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
+            "voxasr-x86-0.1.0" = "sha256-VChLGmi/wwT/PnarfQJ6PdevWJpxW4d1I50O4QVY/HI=";
           };
         };
 
@@ -89,9 +97,8 @@
 
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
-        # Every release binary compiles the GGUF client. The features gate
-        # client code only; transcribe.cpp itself lives in voxtype-gguf-worker.
-        ggufClientFeatures = [ "gguf" "cohere-gguf" "parakeet-gguf" ];
+        # Every release binary compiles the native engine and GGUF client.
+        ggufClientFeatures = [ "native-engine" "gguf" "cohere-gguf" "parakeet-gguf" ];
 
         # ONNX engine feature sets
         # All ONNX engines: Parakeet, Moonshine, SenseVoice, Paraformer, Dolphin, Omnilingual
@@ -103,6 +110,7 @@
           "dolphin"
           "omnilingual"
           "cohere"
+          "ml-diarization"
         ];
 
         onnxCudaFeatures = [
@@ -114,6 +122,7 @@
           "dolphin-cuda"
           "omnilingual-cuda"
           "cohere-cuda"
+          "ml-diarization"
         ];
 
         # Only Parakeet has AMD GPU support (via MIGraphX); other engines run on CPU
@@ -131,6 +140,11 @@
           --prefix PATH : ${pkgs.lib.makeBinPath runtimeDeps} \
           --suffix PATH : ${pkgs.lib.makeBinPath (meetingRuntimeDeps ++ baseRuntimeDeps)}'';
 
+        # voxasr-vk dlopens libvulkan.so.1 at runtime; suffixing vulkan-loader
+        # keeps /run/opengl-driver/lib ahead of it for host GPU ICDs on NixOS.
+        vulkanLoaderArgs = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          --suffix LD_LIBRARY_PATH : "${pkgs.vulkan-loader}/lib"'';
+
         # Wrap a package with runtime dependencies
         wrapVoxtype = wrapVoxtypeWith [];
         wrapVoxtypeWith = extraRuntimeDeps: pkg: pkgs.symlinkJoin {
@@ -139,7 +153,8 @@
           buildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
             wrapProgram $out/bin/voxtype \
-              ${runtimePathArgs}${pkgs.lib.optionalString (extraRuntimeDeps != []) " \\\n              --prefix PATH : ${pkgs.lib.makeBinPath extraRuntimeDeps}"}
+              ${runtimePathArgs} \
+              ${vulkanLoaderArgs}${pkgs.lib.optionalString (extraRuntimeDeps != []) " \\\n              --prefix PATH : ${pkgs.lib.makeBinPath extraRuntimeDeps}"}
           '';
           inherit (pkg) meta;
         };
@@ -154,6 +169,7 @@
           postBuild = ''
             wrapProgram $out/bin/voxtype \
               ${runtimePathArgs} \
+              ${vulkanLoaderArgs} \
               --set ORT_DYLIB_PATH "${onnxruntime}/lib/libonnxruntime.${libExt}" \
               --prefix LD_LIBRARY_PATH : "${onnxruntime}/lib" \
               ${extraWrapperArgs}
@@ -171,7 +187,7 @@
         '';
 
         # ONNX Runtime variants for different GPU backends
-        onnxruntimeCuda = pkgsUnfree.onnxruntime.override { cudaSupport = true; };
+        onnxruntimeCuda = pkgsCuda.onnxruntime;
         onnxruntimeRocm = pkgs.onnxruntime.override { rocmSupport = true; };
 
 
@@ -292,6 +308,11 @@
               # /proc/self/exe and looks in that directory first.
               ln -s ${ggufWorker}/bin/voxtype-gguf-worker $out/bin/voxtype-gguf-worker
 
+              # Native messaging host for the meeting speaker browser
+              # extension, which runs $out/bin/voxtype.
+              install -Dm755 packaging/scripts/meeting-speaker-host \
+                $out/lib/voxtype/meeting-speaker-host
+
               # Quickshell QML tree (OSD and the standalone meeting view), laid
               # out as scripts/package.sh does. `voxtype setup quickshell` and
               # the voxtype-osd-quickshell launcher find it at
@@ -306,6 +327,14 @@
                 -C quickshell . | tar -xf - -C $out/share/voxtype/quickshell
               find $out/share/voxtype/quickshell -type f -exec chmod 644 {} \;
               find $out/share/voxtype/quickshell -type d -exec chmod 755 {} \;
+
+              # Meeting speaker browser extension, unpacked, for Chrome's
+              # "Load unpacked". `voxtype setup browser-extension` names this
+              # path; the manifest's key pins the ID the native host allows.
+              mkdir -p $out/share/voxtype/browser-extension
+              cp -r browser-extension/extension/. $out/share/voxtype/browser-extension/
+              find $out/share/voxtype/browser-extension -type f -exec chmod 644 {} \;
+              find $out/share/voxtype/browser-extension -type d -exec chmod 755 {} \;
 
               # Omarchy Settings plugin, staged by the script every package
               # uses. Unused without Omarchy, shipped for parity.
@@ -409,17 +438,17 @@
         });
 
         # Build the ONNX + CUDA variant for NVIDIA GPUs
-        # Uses pkgsUnfree because CUDA has a non-free license (CUDA EULA)
+        # Uses pkgsCuda because CUDA has a non-free license (CUDA EULA)
         onnxCudaUnwrapped = let
           pkg = mkVoxtypeUnwrapped {
             pname = "voxtype-onnx-cuda";
             ggufWorker = ggufWorkerVulkan;
             features = onnxCudaFeatures;
-            extraNativeBuildInputs = [ pkgsUnfree.cudaPackages.cuda_nvcc ];
+            extraNativeBuildInputs = [ pkgsCuda.cudaPackages.cuda_nvcc ];
             extraBuildInputs = [
               onnxruntimeCuda
-              pkgsUnfree.cudaPackages.cudatoolkit
-              pkgsUnfree.cudaPackages.cudnn
+              pkgsCuda.cudaPackages.cudatoolkit
+              pkgsCuda.cudaPackages.cudnn
             ];
           };
         in pkg.overrideAttrs (old: {

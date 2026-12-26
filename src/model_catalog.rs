@@ -145,7 +145,7 @@ fn model_path(models_dir: &Path, engine: &str, model: &str) -> std::path::PathBu
         return crate::model_selection::model_path_in(models_dir, model);
     }
     if engine == "whisper" {
-        models_dir.join(format!("ggml-{}.bin", model))
+        models_dir.join(crate::transcribe::whisper::get_model_filename(model))
     } else {
         models_dir.join(model_dir_name(engine, model))
     }
@@ -862,6 +862,16 @@ mod tests {
     #[test]
     fn catalog_covers_the_settable_engines() {
         for name in ENGINE_NAMES {
+            if *name == "elevenlabs" {
+                // Cloud Scribe models are named in [elevenlabs], never downloaded.
+                assert!(model_catalog(name).is_empty());
+                assert_eq!(download_arg(name, "scribe_v3"), None);
+                continue;
+            }
+            // Cloud engines: settable, with nothing to download.
+            if matches!(*name, "deepgram" | "xai" | "assemblyai") {
+                continue;
+            }
             assert!(
                 CATALOG_ENGINES.contains(name),
                 "engine '{}' is settable but has no model catalog",
@@ -1087,5 +1097,22 @@ mod tests {
             "moonshine-base-ja",
             separate(Moonshine, "base-ja")
         ));
+    }
+
+    #[test]
+    fn whisper_model_path_does_not_double_wrap_raw_filenames() {
+        let dir = Path::new("/models");
+        assert_eq!(
+            model_path(dir, "whisper", "base.en"),
+            dir.join("ggml-base.en.bin")
+        );
+        assert_eq!(
+            model_path(dir, "whisper", "ggml-medium.en-q8_0.bin"),
+            dir.join("ggml-medium.en-q8_0.bin")
+        );
+        assert_eq!(
+            model_path(dir, "whisper", "custom-quant.gguf"),
+            dir.join("custom-quant.gguf")
+        );
     }
 }

@@ -56,6 +56,15 @@ impl TrayState {
     }
 }
 
+/// The tray's name for a cloud source, "Soniox Cloud": the same label
+/// Waybar shows. See [`crate::status_json::DictationStatus::cloud_label`].
+pub fn cloud_source_label(
+    status: &crate::status_json::DictationStatus,
+    remote_preset: Option<&str>,
+) -> Option<String> {
+    status.cloud_label(remote_preset)
+}
+
 /// Where a meeting is, as the daemon's `meeting_state` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeetingTrayState {
@@ -148,9 +157,13 @@ pub enum TrayAction {
     PauseMeeting,
     /// `voxtype meeting resume`.
     ResumeMeeting,
+    /// Switch plain dictation between `"local"` and `"cloud"` (`voxtype config set dictation.source ...`).
+    SelectDictationSource(&'static str),
     /// Turn meeting mode on: `voxtype config set meeting.enabled true`,
     /// then restart the daemon.
     EnableMeetings,
+    /// Stop the voxtype daemon cleanly (#1209).
+    Quit,
 }
 
 impl TrayAction {
@@ -170,6 +183,8 @@ impl TrayAction {
             Self::CopyLastTranscript => &["history", "copy", "--json"],
             Self::PauseHistory => &["history", "pause", "--json"],
             Self::ResumeHistory => &["history", "resume", "--json"],
+            Self::SelectDictationSource("local") => &["config", "set", "dictation.source", "local"],
+            Self::SelectDictationSource("cloud") => &["config", "set", "dictation.source", "cloud"],
             _ => return None,
         })
     }
@@ -238,6 +253,12 @@ struct VoxtypeTray {
     starting: Option<std::time::Instant>,
     /// Tells the tray task to arm the start timeout.
     start_clicked: Option<mpsc::UnboundedSender<()>>,
+    /// The idle line when it says more than "Ready": "Ready (Soniox
+    /// Cloud)", or "Not ready (Soniox Cloud: no API key)". See
+    /// [`crate::status_json::IdleNote`].
+    source: Option<crate::status_json::IdleNote>,
+    /// Full dictation status for the Option B "Dictate with" radio group.
+    dictation: Option<crate::status_json::DictationStatus>,
 }
 
 impl VoxtypeTray {
@@ -252,16 +273,30 @@ impl VoxtypeTray {
 
     /// The status line, tooltip title and tooltip body. Dictation wins while
     /// it is doing something; only its idle "Ready" gives way to a meeting.
-    fn status_text(&self) -> &'static str {
+    /// Idle names a cloud source, "Ready (Soniox Cloud)", so audio going to
+    /// a provider is never a surprise; the local setup stays plain "Ready".
+    fn status_text(&self) -> String {
+        // A setup that cannot run (a cloud engine with no key) also leaves
+        // the error state behind; its reason says more than "Dictation
+        // failed".
+        if let (TrayState::Error, Some(note @ crate::status_json::IdleNote::NotReady { .. })) =
+            (self.state, &self.source)
+        {
+            return note.tray_text();
+        }
         if self.state != TrayState::Idle {
-            return self.state.tooltip_body();
+            return self.state.tooltip_body().to_string();
         }
         match self.meeting_state() {
-            MeetingTrayState::Idle => self.state.tooltip_body(),
-            MeetingTrayState::Starting => "Starting meeting...",
-            MeetingTrayState::Recording => "Meeting in progress",
-            MeetingTrayState::Paused => "Meeting paused",
-            MeetingTrayState::Finalizing => "Finishing meeting...",
+            MeetingTrayState::Idle => self
+                .source
+                .as_ref()
+                .map(|note| note.tray_text())
+                .unwrap_or_else(|| self.state.tooltip_body().to_string()),
+            MeetingTrayState::Starting => "Starting meeting...".to_string(),
+            MeetingTrayState::Recording => "Meeting in progress".to_string(),
+            MeetingTrayState::Paused => "Meeting paused".to_string(),
+            MeetingTrayState::Finalizing => "Finishing meeting...".to_string(),
         }
     }
 
@@ -391,6 +426,95 @@ impl VoxtypeTray {
         }
     }
 
+    /// Option B "Dictate with" radio group: `Local (<name>)` / `Cloud (<name>)`.
+    /// Clicking an unready side opens Settings instead of switching to it.
+    fn dictate_with_menu(&self) -> Option<ksni::MenuItem<Self>> {
+        let d = self.dictation.as_ref()?;
+        let format_side = |prefix: &str,
+                           side: Option<&crate::status_json::SideStatus>,
+                           fallback_engine: Option<&str>|
+         -> (String, bool) {
+            if let Some(s) = side {
+                let name = if s.label.is_empty() {
+                    String::new()
+                } else {
+                    s.label.clone()
+                };
+                if s.ready {
+                    let lbl = if name.is_empty() {
+                        prefix.to_string()
+                    } else {
+                        format!("{prefix} ({name})")
+                    };
+                    (lbl, true)
+                } else {
+                    let prob = s.problem.as_deref().unwrap_or("Not ready");
+                    let lbl = if name.is_empty() {
+                        format!("{prefix} ({prob})")
+                    } else {
+                        format!("{prefix} ({name}: {prob})")
+                    };
+                    (lbl, false)
+                }
+            } else {
+                let name = fallback_engine
+                    .and_then(|e| e.parse::<crate::config::TranscriptionEngine>().ok())
+                    .map(|e| e.info().display_name.to_string())
+                    .or_else(|| fallback_engine.map(str::to_string))
+                    .unwrap_or_default();
+                let lbl = if name.is_empty() {
+                    format!("{prefix} (Not set up)")
+                } else {
+                    format!("{prefix} ({name})")
+                };
+                (lbl, !name.is_empty())
+            }
+        };
+
+        let (local_label, local_ready) =
+            format_side("Local", d.local.as_ref(), d.local_engine.as_deref());
+        let (cloud_label, cloud_ready) =
+            format_side("Cloud", d.cloud.as_ref(), d.cloud_engine.as_deref());
+        let selected = if d.source == "cloud" && !d.fell_back {
+            1
+        } else {
+            0
+        };
+        Some(
+            SubMenu {
+                label: "Dictate with".into(),
+                submenu: vec![RadioGroup {
+                    selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        let (side, ready) = if idx == 1 {
+                            ("cloud", cloud_ready)
+                        } else {
+                            ("local", local_ready)
+                        };
+                        if ready {
+                            (this.actions)(TrayAction::SelectDictationSource(side));
+                        } else {
+                            (this.actions)(TrayAction::OpenSettings);
+                        }
+                    }),
+                    options: vec![
+                        RadioItem {
+                            label: local_label,
+                            ..Default::default()
+                        },
+                        RadioItem {
+                            label: cloud_label,
+                            ..Default::default()
+                        },
+                    ],
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+        )
+    }
+
     fn language_menu(&self) -> ksni::MenuItem<Self> {
         let menu = self
             .language
@@ -513,11 +637,8 @@ impl Tray for VoxtypeTray {
         String::new()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let mut icon = state_icon(self.state);
-        if self.badged() {
-            upgrade_badge(&mut icon);
-        }
-        vec![icon]
+        let badged = self.badged();
+        state_icons(self.state, badged)
     }
     fn attention_icon_name(&self) -> String {
         String::new()
@@ -532,7 +653,7 @@ impl Tray for VoxtypeTray {
         let description = if self.upgrade.has_offers() {
             format!("{}\n{}", self.status_text(), self.upgrade.offers.join("\n"))
         } else {
-            self.status_text().into()
+            self.status_text()
         };
         ToolTip {
             // Omarchy's compact tooltip displays the title, not the body.
@@ -544,13 +665,16 @@ impl Tray for VoxtypeTray {
     // Hosts use ItemIsMenu to show the native menu. Legacy Activate is harmless.
     fn activate(&mut self, _x: i32, _y: i32) {}
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        let mut menu: Vec<ksni::MenuItem<Self>> = vec![
-            StandardItem {
-                label: format!("Voxtype: {}", self.status_text()),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
+        let mut menu: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
+            label: format!("Voxtype: {}", self.status_text()),
+            enabled: false,
+            ..Default::default()
+        }
+        .into()];
+        if let Some(dictate_with) = self.dictate_with_menu() {
+            menu.push(dictate_with);
+        }
+        menu.push(
             StandardItem {
                 label: "Settings...".into(),
                 icon_name: "preferences-system-symbolic".into(),
@@ -558,7 +682,7 @@ impl Tray for VoxtypeTray {
                 ..Default::default()
             }
             .into(),
-        ];
+        );
         menu.extend(self.upgrade_items());
         menu.push(
             StandardItem {
@@ -653,6 +777,16 @@ impl Tray for VoxtypeTray {
             MenuItem::Separator,
         ]);
         menu.extend(self.meeting_items());
+        menu.push(MenuItem::Separator);
+        menu.push(
+            StandardItem {
+                label: "Quit".into(),
+                icon_name: "application-exit-symbolic".into(),
+                activate: Box::new(|this: &mut Self| (this.actions)(TrayAction::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        );
         menu
     }
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
@@ -661,13 +795,86 @@ impl Tray for VoxtypeTray {
     }
 }
 
+/// Tray icon pixmap sizes published over SNI (#1227).
+///
+/// Panels draw tray icons at 16–32 px; providing pre-scaled small pixmaps
+/// alongside the 128 px master keeps thin strokes legible on high-DPI bars.
+const TRAY_ICON_SIZES: &[usize] = &[16, 22, 24, 32, 128];
+
+/// Build the full set of SNI pixmaps for `state` (with optional upgrade badge).
+fn state_icons(state: TrayState, badged: bool) -> Vec<ksni::Icon> {
+    let base = base_icon(state);
+    TRAY_ICON_SIZES
+        .iter()
+        .map(|&size| {
+            let mut icon = if size as i32 == base.width && size as i32 == base.height {
+                base.clone()
+            } else {
+                downscale_icon(base, size)
+            };
+            apply_state_badge(&mut icon, state);
+            if badged {
+                upgrade_badge(&mut icon);
+            }
+            icon
+        })
+        .collect()
+}
+
+/// Area-averaged downscale in premultiplied ARGB with a slight alpha boost
+/// so thin 2 px strokes remain legible at 16–24 px (#1227).
+fn downscale_icon(src: &ksni::Icon, target: usize) -> ksni::Icon {
+    let sw = src.width.max(1) as usize;
+    let sh = src.height.max(1) as usize;
+    let mut data = vec![0u8; target * target * 4];
+    for ty in 0..target {
+        let y0 = ty * sh / target;
+        let y1 = ((ty + 1) * sh / target).max(y0 + 1).min(sh);
+        for tx in 0..target {
+            let x0 = tx * sw / target;
+            let x1 = ((tx + 1) * sw / target).max(x0 + 1).min(sw);
+            let mut sa = 0.0f64;
+            let mut sr = 0.0f64;
+            let mut sg = 0.0f64;
+            let mut sb = 0.0f64;
+            let mut count = 0.0f64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * sw + sx) * 4;
+                    let a = src.data[i] as f64 / 255.0;
+                    sa += a;
+                    sr += src.data[i + 1] as f64 * a;
+                    sg += src.data[i + 2] as f64 * a;
+                    sb += src.data[i + 3] as f64 * a;
+                    count += 1.0;
+                }
+            }
+            let out_i = (ty * target + tx) * 4;
+            if sa > 0.0 && count > 0.0 {
+                let avg_a = (sa / count).clamp(0.0, 1.0);
+                // Mild gamma lift on alpha keeps thin strokes crisp at 16–24 px.
+                let boosted_a = avg_a.powf(0.75).clamp(0.0, 1.0);
+                data[out_i] = (boosted_a * 255.0).round() as u8;
+                data[out_i + 1] = (sr / sa).round().clamp(0.0, 255.0) as u8;
+                data[out_i + 2] = (sg / sa).round().clamp(0.0, 255.0) as u8;
+                data[out_i + 3] = (sb / sa).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    ksni::Icon {
+        width: target as i32,
+        height: target as i32,
+        data,
+    }
+}
+
 // Embedded fallback means a read-only home or a missing icon installer is harmless.
 // PNG pixels are converted to SNI's network-order ARGB, not native-endian RGBA.
-fn state_icon(state: TrayState) -> ksni::Icon {
+fn base_icon(state: TrayState) -> &'static ksni::Icon {
     static IDLE: OnceLock<ksni::Icon> = OnceLock::new();
     static RECORDING: OnceLock<ksni::Icon> = OnceLock::new();
     let recording = matches!(state, TrayState::Recording | TrayState::Error);
-    let icon = if recording { &RECORDING } else { &IDLE }.get_or_init(|| {
+    if recording { &RECORDING } else { &IDLE }.get_or_init(|| {
         let bytes: &[u8] = if recording {
             include_bytes!("../assets/icon-recording.png")
         } else {
@@ -691,28 +898,45 @@ fn state_icon(state: TrayState) -> ksni::Icon {
             height: info.height as i32,
             data,
         }
-    });
-    let mut icon = icon.clone();
-    // Distinct high-contrast badges also distinguish busy/error without color.
-    if matches!(state, TrayState::Transcribing | TrayState::Error) {
-        let w = icon.width as usize;
-        for y in 4..36 {
-            for x in (w - 36)..(w - 4) {
-                let i = (y * w + x) * 4;
-                let mark = if state == TrayState::Error {
-                    (x > w - 23 && x < w - 17) && !(24..=28).contains(&y)
-                } else {
-                    y == 9 || y == 30 || (x + y) % 16 < 3
-                };
-                icon.data[i..i + 4].copy_from_slice(if mark {
-                    &[255, 255, 255, 255]
-                } else {
-                    &[255, 30, 30, 30]
-                });
-            }
+    })
+}
+
+/// Distinct high-contrast badges distinguish busy/error without color, scaled
+/// proportionally to the pixmap size.
+fn apply_state_badge(icon: &mut ksni::Icon, state: TrayState) {
+    if !matches!(state, TrayState::Transcribing | TrayState::Error) {
+        return;
+    }
+    let w = icon.width.max(0) as usize;
+    let h = icon.height.max(0) as usize;
+    if w < 12 || h < 12 || icon.data.len() < w * h * 4 {
+        return;
+    }
+    let pad = (w / 32).max(1);
+    let badge = (w / 4).max(5);
+    let y0 = pad;
+    let y1 = (pad + badge).min(h);
+    let x0 = w.saturating_sub(pad + badge);
+    let x1 = w.saturating_sub(pad);
+    let bw = (x1 - x0).max(1);
+    let bh = (y1 - y0).max(1);
+    for y in y0..y1 {
+        let ry = ((y - y0) * 32) / bh;
+        for x in x0..x1 {
+            let rx = ((x - x0) * 32) / bw;
+            let i = (y * w + x) * 4;
+            let mark = if state == TrayState::Error {
+                (13..=18).contains(&rx) && !(20..=24).contains(&ry)
+            } else {
+                (4..=6).contains(&ry) || (25..=27).contains(&ry) || (rx + ry) % 16 < 3
+            };
+            icon.data[i..i + 4].copy_from_slice(if mark {
+                &[255, 255, 255, 255]
+            } else {
+                &[255, 30, 30, 30]
+            });
         }
     }
-    icon
 }
 
 /// A filled dot in the top-right corner, ringed in white so it reads on light
@@ -724,15 +948,17 @@ fn upgrade_badge(icon: &mut ksni::Icon) {
     if w < 16 || h < 16 || icon.data.len() < w * h * 4 {
         return;
     }
-    let r = (w.min(h) / 8).max(4) as i64;
-    let (cx, cy) = (w as i64 - r - 2, r + 2);
+    let r = (w.min(h) / 8).max(3) as i64;
+    let ring_w = if w <= 24 { 1 } else { 2 };
+    let pad = if w <= 24 { 1 } else { 2 };
+    let (cx, cy) = (w as i64 - r - pad, r + pad);
     for y in 0..h as i64 {
         for x in 0..w as i64 {
             let d2 = (x - cx).pow(2) + (y - cy).pow(2);
             if d2 > r * r {
                 continue;
             }
-            let ring = d2 > (r - 2).pow(2);
+            let ring = d2 > (r - ring_w).pow(2);
             let i = (y as usize * w + x as usize) * 4;
             // Network-order ARGB, as everywhere else in this file.
             icon.data[i..i + 4].copy_from_slice(if ring {
@@ -759,6 +985,7 @@ fn spawn_inner(
     mut upgrade_rx: mpsc::UnboundedReceiver<UpgradeMenu>,
     mut meeting_rx: watch::Receiver<MeetingMenu>,
     mut history_rx: watch::Receiver<HistoryMenu>,
+    mut source_rx: watch::Receiver<Option<crate::status_json::IdleNote>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let initial = *rx.borrow_and_update();
@@ -772,6 +999,8 @@ fn spawn_inner(
             history: *history_rx.borrow_and_update(),
             starting: None,
             start_clicked: Some(start_tx),
+            source: source_rx.borrow_and_update().clone(),
+            dictation: None,
         };
         let start = tray.assume_sni_available(true).spawn();
         // Bounded, cancellable startup. D-Bus must never hold dictation startup hostage.
@@ -787,12 +1016,17 @@ fn spawn_inner(
         let state = *rx.borrow_and_update();
         let meeting = *meeting_rx.borrow_and_update();
         let history = *history_rx.borrow_and_update();
+        let source = source_rx.borrow_and_update().clone();
         handle
             .0
             .update(|tray| {
                 tray.state = state;
                 tray.set_meeting(meeting);
                 tray.history = history;
+                tray.source = source;
+                tray.dictation = crate::status_json::DictationStatus::read_live(
+                    &crate::config::Config::runtime_dir(),
+                );
             })
             .await;
         // The state channel alone decides the tray's lifetime; upgrade senders
@@ -801,6 +1035,7 @@ fn spawn_inner(
         let mut upgrades_open = true;
         let mut meeting_open = true;
         let mut history_open = true;
+        let mut source_open = true;
         let mut start_deadline: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
@@ -856,6 +1091,23 @@ fn spawn_inner(
                     let history = *history_rx.borrow_and_update();
                     if handle.0.update(|tray| tray.history = history).await.is_none() { break; }
                 }
+                changed = source_rx.changed(), if source_open => {
+                    if changed.is_err() { source_open = false; continue; }
+                    let source = source_rx.borrow_and_update().clone();
+                    if handle
+                        .0
+                        .update(|tray| {
+                            tray.source = source;
+                            tray.dictation = crate::status_json::DictationStatus::read_live(
+                                &crate::config::Config::runtime_dir(),
+                            );
+                        })
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
+                }
             }
         }
         handle.0.shutdown().await;
@@ -876,6 +1128,7 @@ pub fn spawn_with_actions(
         mpsc::unbounded_channel().1,
         watch::channel(MeetingMenu::default()).1,
         watch::channel(HistoryMenu::default()).1,
+        watch::channel(None).1,
     )
 }
 
@@ -888,6 +1141,7 @@ pub fn spawn(rx: watch::Receiver<TrayState>) -> tokio::task::JoinHandle<()> {
         mpsc::unbounded_channel().1,
         watch::channel(MeetingMenu::default()).1,
         watch::channel(HistoryMenu::default()).1,
+        watch::channel(None).1,
     )
 }
 
@@ -916,12 +1170,37 @@ fn dispatch_action(action: TrayAction) {
         tokio::spawn(open_meetings());
         return;
     }
+    if action == TrayAction::Quit {
+        // Send SIGTERM to the daemon process so it runs its normal graceful
+        // shutdown and exits 0 (keeping systemd's Restart=on-failure stopped,
+        // and exiting cleanly when started manually) (#1209).
+        unsafe {
+            libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM);
+        }
+        return;
+    }
     tokio::spawn(async move {
-        // On Omarchy with the Settings panel loaded, open the panel; anything
-        // else (no shell, panel not linked, hung shell) opens the TUI.
+        // On Omarchy with the Settings panel loaded, open the panel. Other
+        // desktops get the GTK settings window when it is installed, and
+        // anything else (no shell, no window, no display) the TUI.
         if action == TrayAction::OpenSettings && open_settings_plugin(&["open"]).await {
             OPENING.store(false, Ordering::Release);
             return;
+        }
+        if action == TrayAction::OpenSettings {
+            if let Some(window) = settings_window(None) {
+                let spawned = Command::from(window).spawn();
+                OPENING.store(false, Ordering::Release);
+                match spawned {
+                    // Reap it when it closes; a second launch hands over to
+                    // the running window and exits at once.
+                    Ok(mut child) => {
+                        let _ = child.wait().await;
+                    }
+                    Err(error) => tracing::warn!(%error, "Could not open the settings window"),
+                }
+                return;
+            }
         }
         let result = async {
             let bin = std::env::current_exe()?;
@@ -954,6 +1233,17 @@ fn dispatch_action(action: TrayAction) {
             }
         }
     });
+}
+
+/// The GTK settings window, for desktops without the Omarchy panel.
+/// `setup` opens it on the `local` or `cloud` setup.
+fn settings_window(setup: Option<&str>) -> Option<std::process::Command> {
+    crate::meeting::view::frontend::settings_window_command(
+        &crate::osd::frontend::SystemProbe,
+        None,
+        None,
+        setup,
+    )
 }
 
 fn is_history_action(action: TrayAction) -> bool {
@@ -1107,6 +1397,9 @@ const SETTINGS_PLUGIN_TIMEOUT: Duration = Duration::from_secs(3);
 const MIGRATE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Read the offer after startup has settled, never in its way.
 const MIGRATE_STATUS_DELAY: Duration = Duration::from_secs(3);
+/// How often the history entries re-read `[history]` where the config
+/// file's directory cannot be watched.
+const HISTORY_POLL: Duration = Duration::from_secs(1);
 
 fn graphical_session() -> bool {
     ["WAYLAND_DISPLAY", "DISPLAY"]
@@ -1190,6 +1483,83 @@ fn find_terminal() -> Option<std::path::PathBuf> {
         .map(String::as_str)
         .chain(TERMINALS.iter().copied())
         .find_map(find_in_path)
+}
+
+/// Open the settings on the cloud setup, for the first-run "Use the cloud"
+/// action: the Omarchy panel's cloud setup (`setup cloud`, which opens the
+/// panel there or jumps to it, and never closes it), then the shell's
+/// `summon` with the `{"setup":"cloud"}` payload for an older panel, then
+/// its Engine section, else `voxtype configure` through its launcher.
+/// Returns whether one of them opened.
+pub async fn open_cloud_settings() -> bool {
+    if open_settings_plugin(&["setup", "cloud"]).await
+        || summon_panel_cloud_setup(find_omarchy_shell()).await
+        || open_settings_engine_section().await
+    {
+        return true;
+    }
+    if !graphical_session() {
+        tracing::warn!("No graphical session; run `voxtype configure` to choose a cloud engine");
+        return false;
+    }
+    // The GTK settings window, straight on its cloud setup.
+    if let Some(window) = settings_window(Some("cloud")) {
+        match Command::from(window).spawn() {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                return true;
+            }
+            Err(error) => tracing::warn!(%error, "Could not open the settings window"),
+        }
+    }
+    let launcher = std::env::current_exe()
+        .ok()
+        .and_then(|bin| {
+            bin.parent()
+                .map(|dir| dir.join("voxtype-configure-launcher"))
+        })
+        .filter(|companion| companion.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("voxtype-configure-launcher"));
+    match Command::new(launcher)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await
+    {
+        Ok(status) => status.success(),
+        Err(error) => {
+            tracing::warn!(%error, "Could not open voxtype configure");
+            false
+        }
+    }
+}
+
+/// The cloud setup through the shell's registry, for a panel that predates
+/// the `setup` verb but takes the payload form: `omarchy-shell shell summon
+/// io.voxtype.settings '{"setup":"cloud"}'`. Summon never closes an open
+/// panel. The shell's summon answers `ok` when it opened the panel and
+/// `unknown` when the plugin is missing or disabled, exiting 0 both times,
+/// so only `ok` counts.
+async fn summon_panel_cloud_setup(shell: Option<std::path::PathBuf>) -> bool {
+    let Some(shell) = shell else {
+        return false;
+    };
+    let mut command = Command::new(shell);
+    command
+        .args([
+            "shell",
+            "summon",
+            "io.voxtype.settings",
+            r#"{"setup":"cloud"}"#,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(SETTINGS_PLUGIN_TIMEOUT, command.output()).await {
+        Ok(Ok(out)) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
+        _ => false,
+    }
 }
 
 /// Asks the Omarchy Settings plugin to open on its Engine section.
@@ -1322,6 +1692,7 @@ pub struct TrayRuntime {
     meeting_tx: watch::Sender<MeetingMenu>,
     history_tx: watch::Sender<HistoryMenu>,
     history_refresh: Option<tokio::task::JoinHandle<()>>,
+    source_tx: watch::Sender<Option<crate::status_json::IdleNote>>,
 }
 impl TrayRuntime {
     pub fn start(enabled: bool) -> Option<Self> {
@@ -1332,6 +1703,7 @@ impl TrayRuntime {
         let (upgrade_tx, upgrade_rx) = mpsc::unbounded_channel();
         let (meeting_tx, meeting_rx) = watch::channel(MeetingMenu::default());
         let (history_tx, history_rx) = watch::channel(HistoryMenu::default());
+        let (source_tx, source_rx) = watch::channel(None);
         Some(Self {
             tx: Some(tx),
             task: spawn_inner(
@@ -1341,6 +1713,7 @@ impl TrayRuntime {
                 upgrade_rx,
                 meeting_rx,
                 history_rx,
+                source_rx,
             ),
             language: None,
             language_rx: mpsc::unbounded_channel().1,
@@ -1349,6 +1722,7 @@ impl TrayRuntime {
             meeting_tx,
             history_tx,
             history_refresh: None,
+            source_tx,
         })
     }
     /// The daemon's tray. Reads the model upgrade offer once startup has
@@ -1413,8 +1787,22 @@ impl TrayRuntime {
         let history_tx = runtime.history_tx.clone();
         let mut history_reader =
             crate::history::recorder::Recorder::new(config, config_path.clone());
+        // The entries show `[history]` from the config file, so look again
+        // when the file's directory changes rather than every second, which
+        // woke the idle daemon three times a second for nothing.
+        let history_dir = config_path
+            .clone()
+            .or_else(crate::config::Config::resolve_existing_path)
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
         runtime.history_refresh = Some(tokio::spawn(async move {
+            use crate::trigger_watch::TriggerWatch;
+            let mut changes = match history_dir {
+                Some(dir) => TriggerWatch::watch_or_poll(&dir, HISTORY_POLL),
+                None => TriggerWatch::polling(HISTORY_POLL),
+            };
             loop {
+                changes.changed().await;
                 let refreshed = tokio::task::spawn_blocking(move || {
                     let menu = HistoryMenu::from(history_reader.refresh());
                     (history_reader, menu)
@@ -1432,7 +1820,6 @@ impl TrayRuntime {
                         true
                     }
                 });
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }));
         let initial = runtime.upgrade_tx.clone();
@@ -1491,6 +1878,7 @@ impl TrayRuntime {
             ..Default::default()
         });
         let (history_tx, history_rx) = watch::channel(HistoryMenu::from(&config.history));
+        let (source_tx, source_rx) = watch::channel(None);
         let task = spawn_inner(
             rx,
             actions,
@@ -1498,6 +1886,7 @@ impl TrayRuntime {
             upgrade_rx,
             meeting_rx,
             history_rx,
+            source_rx,
         );
         Some(Self {
             tx: Some(tx),
@@ -1509,7 +1898,23 @@ impl TrayRuntime {
             meeting_tx,
             history_tx,
             history_refresh: None,
+            source_tx,
         })
+    }
+    /// Show the dictation source next to the idle status: "Ready (Soniox
+    /// Cloud)" while plain dictation goes to a cloud engine. The daemon
+    /// calls this whenever its setup changes, so a flip shows at once.
+    pub fn update_dictation(
+        &self,
+        status: &crate::status_json::DictationStatus,
+        remote_preset: Option<&str>,
+    ) {
+        let label = status.idle_note(remote_preset);
+        self.source_tx.send_if_modified(|old| {
+            let changed = *old != label;
+            *old = label;
+            changed
+        });
     }
     /// Replace the upgrade entries with what the status object now says, for
     /// a caller that already holds it (the daemon after computing it).
@@ -1601,6 +2006,37 @@ mod tests {
         assert_eq!(log.trim(), "io.voxtype.settings open");
     }
 
+    /// An older panel takes the cloud setup only through `shell summon`,
+    /// which answers `ok` when it opened the panel and `unknown` (exit 0)
+    /// when the plugin is missing or disabled.
+    #[tokio::test]
+    async fn summon_counts_only_an_ok_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "ok");
+        assert!(summon_panel_cloud_setup(Some(shell)).await);
+        let log = std::fs::read_to_string(dir.path().join("omarchy-shell.log")).unwrap();
+        assert_eq!(
+            log.trim(),
+            r#"shell summon io.voxtype.settings {"setup":"cloud"}"#
+        );
+
+        for answer in ["unknown", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let shell = fake_shell(dir.path(), answer);
+            assert!(!summon_panel_cloud_setup(Some(shell)).await, "{answer:?}");
+        }
+        assert!(!summon_panel_cloud_setup(None).await);
+    }
+
+    #[tokio::test]
+    async fn the_setup_verb_needs_an_ok_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "ok");
+        assert!(open_settings_plugin_with(Some(shell), &["setup", "cloud"]).await);
+        let log = std::fs::read_to_string(dir.path().join("omarchy-shell.log")).unwrap();
+        assert_eq!(log.trim(), "io.voxtype.settings setup cloud");
+    }
+
     #[tokio::test]
     async fn settings_falls_back_when_the_panel_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
@@ -1628,6 +2064,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         let ksni::MenuItem::SubMenu(menu) = tray.language_menu() else {
             panic!("submenu missing")
@@ -1653,6 +2091,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         assert!(tray.menu().iter().any(|item| matches!(item,
             ksni::MenuItem::SubMenu(menu) if menu.label.starts_with("Language"))));
@@ -1669,6 +2109,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         let menu = tray.menu();
         let items: Vec<_> = menu
@@ -1714,6 +2156,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         let idle = tray.icon_pixmap();
         tray.state = TrayState::Recording;
@@ -1759,6 +2203,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         }
     }
 
@@ -2034,6 +2480,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         assert!(t.icon_name().is_empty());
     }
@@ -2050,6 +2498,8 @@ mod tests {
             meeting: MeetingMenu::default(),
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         };
         assert!(t.attention_icon_name().is_empty());
     }
@@ -2112,6 +2562,8 @@ mod tests {
             meeting,
             starting: None,
             start_clicked: None,
+            source: None,
+            dictation: None,
         }
     }
 
@@ -2413,6 +2865,204 @@ mod tests {
         }
     }
 
+    fn dictation(
+        source: &str,
+        engine: &str,
+        fell_back: bool,
+    ) -> crate::status_json::DictationStatus {
+        crate::status_json::DictationStatus {
+            source: source.into(),
+            engine: engine.into(),
+            model: String::new(),
+            local_engine: Some("parakeet".into()),
+            cloud_engine: (source == "cloud" && !fell_back).then(|| engine.into()),
+            fell_back,
+            needs_choice: false,
+            ready: true,
+            problem: None,
+            live: true,
+            local: None,
+            cloud: None,
+        }
+    }
+
+    #[test]
+    fn dictate_with_radio_group_switches_ready_sides_and_opens_settings_when_unready() {
+        assert_eq!(
+            TrayAction::SelectDictationSource("cloud").cli_args(),
+            Some(&["config", "set", "dictation.source", "cloud"][..])
+        );
+        assert_eq!(
+            TrayAction::SelectDictationSource("local").cli_args(),
+            Some(&["config", "set", "dictation.source", "local"][..])
+        );
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut tray = tray_with(UpgradeMenu::default(), Arc::clone(&recorded));
+        let mut d = dictation("local", "parakeet", false);
+        d.local = Some(crate::status_json::SideStatus {
+            label: "Parakeet".into(),
+            ready: true,
+            problem: None,
+        });
+        d.cloud = Some(crate::status_json::SideStatus {
+            label: "ElevenLabs".into(),
+            ready: false,
+            problem: Some("Needs a key".into()),
+        });
+        tray.dictation = Some(d);
+
+        let items = tray.menu();
+        let sub = items
+            .into_iter()
+            .find_map(|item| match item {
+                ksni::MenuItem::SubMenu(s) if s.label == "Dictate with" => Some(s),
+                _ => None,
+            })
+            .expect("Dictate with submenu present");
+        let group = match sub.submenu.into_iter().next().unwrap() {
+            ksni::MenuItem::RadioGroup(g) => g,
+            _ => panic!("expected RadioGroup"),
+        };
+        assert_eq!(group.selected, 0);
+        assert_eq!(group.options[0].label, "Local (Parakeet)");
+        assert_eq!(group.options[1].label, "Cloud (ElevenLabs: Needs a key)");
+
+        // Clicking ready Local writes dictation.source=local; clicking unready Cloud opens Settings.
+        (group.select)(&mut tray, 0);
+        (group.select)(&mut tray, 1);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                TrayAction::SelectDictationSource("local"),
+                TrayAction::OpenSettings
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cloud_source_is_named_and_local_stays_ready() {
+        // Local: plain "Ready", as before.
+        assert_eq!(
+            cloud_source_label(&dictation("local", "parakeet", false), None),
+            None
+        );
+        // Cloud: the engine's display name.
+        assert_eq!(
+            cloud_source_label(&dictation("cloud", "soniox", false), None).as_deref(),
+            Some("Soniox Cloud")
+        );
+        // Cloud with nothing set up dictates locally, so no cloud label.
+        assert_eq!(
+            cloud_source_label(&dictation("cloud", "whisper", true), None),
+            None
+        );
+        // Remote Whisper: the preset name, else "Remote".
+        let remote = dictation("cloud", "remote", false);
+        assert_eq!(
+            cloud_source_label(&remote, None).as_deref(),
+            Some("Remote Cloud")
+        );
+        assert_eq!(
+            cloud_source_label(&remote, Some("groq")).as_deref(),
+            Some("Groq Cloud")
+        );
+        assert_eq!(
+            cloud_source_label(&remote, Some("openai")).as_deref(),
+            Some("OpenAI Cloud")
+        );
+    }
+
+    #[test]
+    fn idle_text_carries_the_cloud_source_and_other_states_do_not() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut tray = meeting_tray(TrayState::Idle, MeetingMenu::default(), log.clone());
+        tray.source = dictation("cloud", "soniox", false).idle_note(None);
+        assert_eq!(tray.status_text(), "Ready (Soniox Cloud)");
+        assert_eq!(tray.tool_tip().title, "Voxtype: Ready (Soniox Cloud)");
+        assert_eq!(
+            standard_items(&tray).remove(0).label,
+            "Voxtype: Ready (Soniox Cloud)"
+        );
+        tray.state = TrayState::Recording;
+        assert_eq!(tray.status_text(), "Recording...");
+        tray.state = TrayState::Idle;
+        tray.meeting = on(MeetingTrayState::Recording);
+        assert_eq!(tray.status_text(), "Meeting in progress");
+
+        let mut local = meeting_tray(TrayState::Idle, MeetingMenu::default(), log);
+        local.source = dictation("local", "parakeet", false).idle_note(None);
+        assert_eq!(local.status_text(), "Ready");
+    }
+
+    /// A source that cannot run says so instead of "Ready", and never
+    /// pretends to be the other source.
+    #[test]
+    fn a_source_that_cannot_run_reads_not_ready() {
+        let not_ready = |source: &str, engine: &str, problem: &str| {
+            let mut status = dictation(source, engine, false);
+            status.ready = false;
+            status.problem = Some(problem.into());
+            status.idle_note(None)
+        };
+        assert_eq!(
+            not_ready("cloud", "soniox", "no API key")
+                .map(|n| n.tray_text())
+                .as_deref(),
+            Some("Not ready (Soniox Cloud: no API key)")
+        );
+        assert_eq!(
+            not_ready("local", "parakeet", "model not downloaded")
+                .map(|n| n.tray_text())
+                .as_deref(),
+            Some("Not ready (model not downloaded)")
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut tray = meeting_tray(TrayState::Idle, MeetingMenu::default(), log);
+        tray.source = not_ready("cloud", "soniox", "no API key");
+        assert_eq!(
+            tray.tool_tip().title,
+            "Voxtype: Not ready (Soniox Cloud: no API key)"
+        );
+        // The startup failure the missing key causes shows the same reason.
+        tray.state = TrayState::Error;
+        assert_eq!(tray.status_text(), "Not ready (Soniox Cloud: no API key)");
+        tray.state = TrayState::Recording;
+        assert_eq!(tray.status_text(), "Recording...");
+    }
+
+    /// The daemon's update reaches the tray's label, and only a change
+    /// sends anything.
+    #[tokio::test]
+    async fn a_flip_updates_the_label() {
+        let runtime = TrayRuntime {
+            tx: None,
+            task: tokio::spawn(async {}),
+            language: None,
+            language_rx: mpsc::unbounded_channel().1,
+            upgrade_tx: mpsc::unbounded_channel().0,
+            upgrade_refresh: None,
+            meeting_tx: watch::channel(MeetingMenu::default()).0,
+            history_tx: watch::channel(HistoryMenu::default()).0,
+            history_refresh: None,
+            source_tx: watch::channel(None).0,
+        };
+        let mut rx = runtime.source_tx.subscribe();
+        runtime.update_dictation(&dictation("cloud", "soniox", false), None);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            rx.borrow_and_update()
+                .as_ref()
+                .map(|n| n.tray_text())
+                .as_deref(),
+            Some("Ready (Soniox Cloud)")
+        );
+        runtime.update_dictation(&dictation("cloud", "soniox", false), None);
+        assert!(!rx.has_changed().unwrap());
+        runtime.update_dictation(&dictation("local", "parakeet", false), None);
+        assert_eq!(*rx.borrow_and_update(), None);
+    }
+
     #[test]
     fn meeting_mode_off_keeps_ready() {
         let tray = meeting_tray(
@@ -2605,5 +3255,29 @@ mod tests {
             TrayAction::PauseHistory.cli_args(),
             Some(["history", "pause", "--json"].as_slice())
         );
+    }
+
+    #[test]
+    fn tray_publishes_small_and_large_icon_pixmaps() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let tray = tray_with(UpgradeMenu::default(), log);
+        let sizes: Vec<(i32, i32)> = tray
+            .icon_pixmap()
+            .into_iter()
+            .map(|i| (i.width, i.height))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![(16, 16), (22, 22), (24, 24), (32, 32), (128, 128)]
+        );
+    }
+
+    #[test]
+    fn tray_menu_exposes_quit_action() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut tray = tray_with(UpgradeMenu::default(), log.clone());
+        click(&mut tray, "Quit");
+        assert_eq!(*log.lock().unwrap(), vec![TrayAction::Quit]);
+        assert_eq!(TrayAction::Quit.cli_args(), None);
     }
 }

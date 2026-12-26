@@ -61,7 +61,7 @@ impl VariantMismatch {
                 Hint::Switch { command },
             ) => format!(
                 "{} was built without --features {}. \
-                 Run `{}` (or open `voxtype configure` and press F2) \
+                 Run `{}` (or open `voxtype configure` and press Enter on the Build row) \
                  to switch to {}.",
                 active,
                 self.required_feature,
@@ -105,23 +105,13 @@ pub enum Remediation {
 /// Map a `TranscriptionEngine` to its required Cargo feature, or `None`
 /// for engines that have no compile-time gate.
 ///
-/// Whisper and Soniox are unconditional in every variant. The remaining
-/// engines are behind feature flags matching their canonical names.
-///
-/// `OpenaiRealtime` is the one exception: its `.name()` is the strum-derived
-/// concatenated lowercase enum name (`"openairealtime"`, matching the
-/// `SenseVoice` → `"sensevoice"` convention used for the TOML `engine =`
-/// string), but the Cargo feature is kebab-case (`"openai-realtime"`) per
-/// the project's existing multi-word feature naming (see `parakeet-cuda`
-/// etc.). Special-cased here rather than changing the enum's serde
-/// representation, which would break existing `engine = "..."` configs for
-/// every other variant.
+/// Whisper, Soniox and Deepgram are unconditional in every variant. The
+/// remaining engines are behind feature flags matching their canonical names,
+/// except the vendor `OpenaiRealtime` (`"openairealtime"`), whose Cargo
+/// feature is kebab-case `"openai-realtime"`; `EngineInfo::cargo_feature`
+/// carries that.
 pub fn required_feature(engine: TranscriptionEngine) -> Option<&'static str> {
-    match engine {
-        TranscriptionEngine::Whisper | TranscriptionEngine::Soniox => None,
-        TranscriptionEngine::OpenaiRealtime => Some("openai-realtime"),
-        other => Some(other.name()),
-    }
+    engine.info().cargo_feature
 }
 
 /// Returns `Some` when the configured engine isn't available in the running
@@ -320,6 +310,25 @@ pub fn detect_gguf_backend_mismatch(
 /// [`detect_gguf_backend_mismatch`] for the worker this process would spawn.
 /// A build without the GGUF client has no worker to ask about.
 pub fn gguf_backend_mismatch(config: &Config) -> Option<GgufBackendMismatch> {
+    #[cfg(feature = "native-engine")]
+    {
+        let runtime = match config.engine {
+            crate::config::TranscriptionEngine::Parakeet => {
+                config.parakeet.as_ref().and_then(|c| c.runtime)
+            }
+            crate::config::TranscriptionEngine::Cohere => {
+                config.cohere.as_ref().and_then(|c| c.runtime)
+            }
+            crate::config::TranscriptionEngine::Gguf => {
+                config.gguf.as_ref().and_then(|c| c.runtime)
+            }
+            _ => None,
+        };
+        if crate::config::EngineRuntime::effective(runtime) == crate::config::EngineRuntime::Native
+        {
+            return None;
+        }
+    }
     #[cfg(any(feature = "cohere-gguf", feature = "parakeet-gguf", feature = "gguf"))]
     {
         detect_gguf_backend_mismatch(config, &crate::transcribe::gguf_subprocess::worker_path())
@@ -356,10 +365,7 @@ mod tests {
                 avx2: true,
                 avx512: false,
             },
-            gpus: Gpus {
-                nvidia: false,
-                amd: false,
-            },
+            gpus: Gpus::default(),
             compiled_features,
             recommendation: Recommendation {
                 whisper: Variant::WhisperAvx2,
@@ -614,6 +620,9 @@ mod tests {
         }
         assert_eq!(required_feature(TranscriptionEngine::Whisper), None);
         assert_eq!(required_feature(TranscriptionEngine::Soniox), None);
+        assert_eq!(required_feature(TranscriptionEngine::Deepgram), None);
+        assert_eq!(required_feature(TranscriptionEngine::AssemblyAi), None);
+        assert_eq!(required_feature(TranscriptionEngine::ElevenLabs), None);
     }
 
     #[test]

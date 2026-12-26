@@ -74,7 +74,7 @@ pub struct TextProcessor {
 fn filler_collisions(language: Option<&str>) -> &'static [&'static str] {
     match language.map(|l| l.split(['-', '_']).next().unwrap_or(l)) {
         Some("pt") => &["um"],
-        Some("de") => &["um"],
+        Some("de") => &["um", "er", "eh"],
         _ => &[],
     }
 }
@@ -104,6 +104,22 @@ fn elongated_filler_pattern(word: &str) -> String {
             )
         }
         _ => regex::escape(word),
+    }
+}
+
+/// Whether this process has not logged `line` before, recording it.
+fn first_lard_notice(line: &str) -> bool {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    note_once(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), line)
+}
+
+/// [`first_lard_notice`] against `seen`.
+fn note_once(seen: &mut Vec<String>, line: &str) -> bool {
+    if seen.iter().any(|known| known == line) {
+        false
+    } else {
+        seen.push(line.to_string());
+        true
     }
 }
 
@@ -240,11 +256,19 @@ impl TextProcessor {
                     let problem = root
                         .and_then(crate::setup::lard::problem)
                         .unwrap_or(problem);
-                    tracing::warn!(
+                    let line = format!(
                         "LARD cleanup unavailable; preserving text. {}. Fix: {}",
                         problem.message(),
                         problem.fix()
                     );
+                    // A processor is built per run and per setup, so the
+                    // same reason would repeat; `voxtype doctor` keeps
+                    // reporting it. A changed reason warns again.
+                    if first_lard_notice(&line) {
+                        tracing::warn!("{line}");
+                    } else {
+                        tracing::info!("{line}");
+                    }
                     None
                 }
             }
@@ -415,12 +439,16 @@ impl TextProcessor {
         let mut result = text.to_string();
 
         // Order matters: longer phrases first to avoid partial matches
-        // Using word boundaries to avoid replacing parts of words
+        // Using word boundaries to avoid replacing parts of words.
+        // Spoken clause/terminal punctuation carries a private-use sentinel
+        // so we can strip surrounding commas/periods Whisper added around
+        // the spoken word ("Hello, period, period, period, lol." ->
+        // "Hello... lol.") without touching ordinary engine punctuation (#1138).
         let punctuation_map: &[(&str, &str)] = &[
             // Multi-word phrases first
-            ("question mark", "?"),
-            ("exclamation mark", "!"),
-            ("exclamation point", "!"),
+            ("question mark", "\u{e009}?"),
+            ("exclamation mark", "\u{e009}!"),
+            ("exclamation point", "\u{e009}!"),
             ("open parenthesis", ATTACH_OPEN_PAREN),
             ("close parenthesis", ATTACH_CLOSE_PAREN),
             ("open paren", ATTACH_OPEN_PAREN),
@@ -441,10 +469,10 @@ impl TextProcessor {
             ("new paragraph", "\n\n"),
             ("new line", "\n"),
             // Single words
-            ("period", "."),
-            ("comma", ","),
-            ("colon", ":"),
-            ("semicolon", ";"),
+            ("period", "\u{e009}."),
+            ("comma", "\u{e009},"),
+            ("colon", "\u{e009}:"),
+            ("semicolon", "\u{e009};"),
             ("dash", "-"),
             ("hyphen", "-"),
             ("underscore", "_"),
@@ -466,6 +494,9 @@ impl TextProcessor {
         for (phrase, symbol) in punctuation_map {
             result = replace_phrase_case_insensitive(&result, phrase, symbol);
         }
+
+        // Strip Whisper-inserted commas/periods wrapped around spoken punctuation (#1138).
+        result = clean_spoken_punctuation_surroundings(&result, self.tight_punctuation);
 
         // Clean up spacing around punctuation
         result = clean_punctuation_spacing(&result, self.tight_punctuation);
@@ -874,6 +905,56 @@ fn glue_attached_symbols(text: &str) -> String {
     result
 }
 
+/// Remove Whisper-inserted commas and trailing periods around spoken
+/// punctuation marks tagged with `\u{e009}` (#1138).
+fn clean_spoken_punctuation_surroundings(text: &str, tight: &[char]) -> String {
+    const SPOKEN_MARK: char = '\u{e009}';
+    if !text.contains(SPOKEN_MARK) {
+        return text.to_string();
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == SPOKEN_MARK && i + 1 < chars.len() {
+            let punct = chars[i + 1];
+            // Trim Whisper-inserted spaces and commas immediately before a
+            // spoken punctuation mark (e.g. "Hello, period" -> "Hello.").
+            if tight.contains(&punct) {
+                while let Some(&last) = out.last() {
+                    if last == ' ' || last == ',' || last == ';' || last == ':' {
+                        out.pop();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push(punct);
+            i += 2;
+
+            // Drop a Whisper-inserted trailing comma right after spoken
+            // punctuation (e.g. "period, lol" -> ". lol"), and drop a
+            // redundant Whisper trailing period right after spoken terminal
+            // punctuation (e.g. "question mark." -> "?", "period." -> ".").
+            // Adjacent spoken punctuation starts with SPOKEN_MARK so it is
+            // preserved ("period, period, period" -> "...").
+            if i < chars.len() {
+                let next = chars[i];
+                if next == ',' || (matches!(punct, '.' | '?' | '!') && next == '.') {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    out.into_iter().collect()
+}
+
 /// Clean up spacing around punctuation marks
 fn clean_punctuation_spacing(text: &str, tight: &[char]) -> String {
     let mut result = text.to_string();
@@ -901,6 +982,23 @@ fn clean_punctuation_spacing(text: &str, tight: &[char]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The same LARD notice warns once per process; a different one (the
+    /// configuration changed) warns again.
+    #[test]
+    fn a_lard_notice_warns_once_per_reason() {
+        let mut seen = Vec::new();
+        assert!(super::note_once(
+            &mut seen,
+            "nothing says your Soniox dictation is English"
+        ));
+        assert!(!super::note_once(
+            &mut seen,
+            "nothing says your Soniox dictation is English"
+        ));
+        assert!(super::note_once(&mut seen, "text.language is de"));
+        assert!(!super::note_once(&mut seen, "text.language is de"));
+    }
+
     fn lard_processor(language: &str, model: &std::path::Path) -> super::TextProcessor {
         let config: crate::config::TextConfig = toml::from_str(&format!(
             "lard_disfluency = true\nlard_model_path = {:?}\nfilter_filler_words = false",
@@ -2062,5 +2160,52 @@ mod tests {
         let processor = TextProcessor::new(&config);
 
         assert_eq!(processor.process("well um I think period"), "well I think.");
+    }
+
+    /// SenseVoice's GGUF arrives with transcribe.cpp's ITN already applied:
+    /// cased, punctuated, numbers as digits. With every cleanup stage that
+    /// could redo that work turned on, the daemon's processor must hand the
+    /// text back as the engine wrote it.
+    #[test]
+    fn gguf_sensevoice_itn_output_is_not_normalized_twice() {
+        let mut config = engine_config(
+            crate::config::TranscriptionEngine::Gguf,
+            "SenseVoiceSmall-Q8_0.gguf",
+        );
+        config.text.punctuation_casing = true;
+        config.text.format_numbers = true;
+        config.text.repair_sentence_breaks = true;
+        config.text.collapse_restarts = true;
+        let processor =
+            super::TextProcessor::new_for_config(&config.text, config.text_language(), &config);
+        for s in [
+            "And so my fellow Americans ask not what your country can do for you, ask what you can do for your country.",
+            "However, due to the slow communication channels, styles in the West could lag behind by 25 to 30 years.",
+            "开饭时间早上9点至下午5点。",
+            "うちの中学は弁当制で持っていきない場合は50円の学校販売のパンを買う。",
+        ] {
+            assert_eq!(processor.process(s), s);
+        }
+    }
+
+    #[test]
+    fn spoken_punctuation_drops_whisper_commas_and_duplicate_periods() {
+        let config = make_config(true, &[]);
+        let processor = TextProcessor::new(&config);
+
+        assert_eq!(
+            processor.process("Hello, period, period, period, lol."),
+            "Hello... lol."
+        );
+        assert_eq!(
+            processor.process("Hello, comma, world, period."),
+            "Hello, world."
+        );
+        assert_eq!(
+            processor.process("Are you coming, question mark."),
+            "Are you coming?"
+        );
+        // Ordinary punctuation without spoken words stays intact.
+        assert_eq!(processor.process("Wait... really?"), "Wait... really?");
     }
 }

@@ -58,6 +58,11 @@ max_duration_secs = 60
 # write nothing; a dictation whose transcription fails is then lost.
 # keep_failed_recordings = true
 
+# Keep recording after the hotkey is released until the microphone goes quiet,
+# for at most this many milliseconds, so a word still being spoken isn't cut
+# off. Stops at once when it's already quiet. 0 disables it.
+# stop_tail_ms = 0
+
 # Pause MPRIS media players (Spotify, Firefox, etc.) before recording starts,
 # then resume them as soon as recording stops. Talks D-Bus directly; no external
 # playerctl binary required.
@@ -197,17 +202,40 @@ translate = false
 
 # --- Remote backend settings (used when backend = "remote") ---
 #
-# Remote server endpoint URL (required for remote backend)
+# Hosted provider preset: "groq", "openai", "together" or "mistral".
+# Fills in the endpoint and model. The API key is read from
+# ~/.config/voxtype/keys/<provider> or the provider's variable (GROQ_API_KEY
+# etc.), never from this file unless remote_api_key is set below.
+# Run `voxtype setup remote --list` for details.
+# remote_provider = "groq"
+#
+# Remote server endpoint URL (required for remote backend without a preset)
 # Examples:
 #   - whisper.cpp server: "http://192.168.1.100:8080"
 #   - OpenAI API: "https://api.openai.com"
 # remote_endpoint = "http://192.168.1.100:8080"
+#
+# Request path appended to remote_endpoint
+# Defaults to "/v1/audio/transcriptions" ("/v1/audio/translations" when
+# translate = true). A stock whisper.cpp server only serves "/inference";
+# when this is set the same path is used for transcription and translation.
+# remote_path = "/inference"
 #
 # Model name to send to remote server (default: "whisper-1")
 # remote_model = "whisper-1"
 #
 # API key for remote server (optional, or use VOXTYPE_WHISPER_API_KEY env var)
 # remote_api_key = ""
+#
+# File holding only the API key, to keep it out of this file
+# remote_api_key_file = "~/.config/voxtype/keys/my-server"
+# Audio format uploaded to the remote endpoint: "wav" (default) or "opus"
+# Ogg Opus compresses 16 kHz mono speech about 8-10x for slow links, but only
+# enable it for servers that decode Ogg Opus.
+# remote_audio_format = "wav"
+#
+# Ogg Opus bitrate in kbps when remote_audio_format = "opus" (default: 32)
+# remote_opus_bitrate_kbps = 32
 #
 # Timeout for remote requests in seconds (default: 30)
 # remote_timeout_secs = 30
@@ -217,14 +245,77 @@ translate = false
 # endpoints treat as auto-detect. whisper.cpp's server instead falls back to its
 # own -l setting (default "en"); enable this so "auto" is sent explicitly.
 # remote_send_auto_language = true
+#
+# When the remote server can't be reached (no connection, timeout, 5xx, 408
+# or 429), transcribe with the local model set by `model` above instead of
+# failing. A rejected key or other 4xx error still fails. (default: false)
+# remote_fallback = true
 
 # --- Streaming recovery ---
 #
-# Applies to every streaming backend. If a backend errors or never finishes
-# after stop, Voxtype transcribes the capture with the configured batch backend.
+# Applies to every streaming backend. If a backend errors, never finishes after
+# stop, or finishes with no text although the audio holds speech, Voxtype
+# transcribes the capture with the configured batch backend.
 # [streaming_recovery]
 # enabled = true
 # stop_timeout_secs = 30
+
+# --- Deepgram cloud transcription ---
+# Select with the root setting: engine = "deepgram"
+# The API key never goes in this file: set DEEPGRAM_API_KEY, or put the key
+# alone in ~/.config/voxtype/keys/deepgram (chmod 600).
+# Dictation streams 16 kHz mono audio to Deepgram's realtime API while you
+# speak; with streaming = false, the finished recording is sent as a WAV.
+# [deepgram]
+# api_key_file = "~/.config/voxtype/keys/deepgram"   # the default
+# model = "nova-3"
+# language = "en"       # BCP-47 code, "auto" (finished recordings only), or "multi"
+# smart_format = true
+# mip_opt_out = true
+# streaming = true
+# endpointing_ms = 300  # streaming: silence that ends a segment; unset uses Deepgram's default
+# timeout_secs = 30
+# endpoint = "https://api.deepgram.com/v1/listen"
+# --- xAI Grok cloud transcription ---
+# Select with the root setting: engine = "xai"
+# The API key never goes in this file: set XAI_API_KEY, or put the key
+# alone in ~/.config/voxtype/keys/xai (chmod 600).
+# The finished recording is sent to xAI when you stop recording.
+# [xai]
+# api_key_file = "~/.config/voxtype/keys/xai"   # the default
+# language = "en"       # ISO 639-1 code; unset or "auto" detects the language
+# format = true         # numbers and dates as written; needs a language
+# timeout_secs = 120
+# --- AssemblyAI Dictation (cloud) ---
+# Select with the root setting: engine = "assemblyai"
+# The API key never goes in this file: set ASSEMBLYAI_API_KEY, or put the
+# key alone in ~/.config/voxtype/keys/assemblyai (chmod 600).
+# The finished recording is sent to AssemblyAI when you stop recording.
+# [assemblyai]
+# api_key_file = "~/.config/voxtype/keys/assemblyai"   # the default
+# cleanup = true          # filler words and self-corrections removed
+# language_codes = []     # e.g. ["en"] or ["en", "es"]; empty lets AssemblyAI decide
+# stt_prompt = "A standup about the Hyprland port"     # context, up to 6000 characters
+# llm_instruction = "Rewrite as a bulleted list"       # replaces the default cleanup
+# rewrite_mode = "smart"  # or "fast"
+# timeout_secs = 90
+
+# --- ElevenLabs Scribe (cloud) ---
+# Select with the root setting: engine = "elevenlabs"
+# The API key never goes in this file: set ELEVENLABS_API_KEY, or put the
+# key alone in ~/.config/voxtype/keys/elevenlabs (chmod 600).
+# Audio is streamed to ElevenLabs while you speak (realtime, partials), or
+# the finished recording is sent when you stop (batch).
+# [elevenlabs]
+# api_key_file = "~/.config/voxtype/keys/elevenlabs"   # the default
+# mode = "realtime"        # "partials" also types provisional text; "batch" waits for stop
+# region = "global"        # or "us", "eu", "india", "singapore"
+# language_code = "en"     # unset lets ElevenLabs detect it
+# model = "scribe_v3"                # batch model
+# realtime_model = "scribe_v3_live"  # realtime and partials model
+# commit_strategy = "vad"  # or "manual": commit once, when you stop
+# no_verbatim = false      # true drops filler words and false starts
+# vad_silence_threshold_secs = 1.5
 
 [output]
 # Primary output mode: "type" or "clipboard"
@@ -241,6 +332,22 @@ fallback_to_clipboard = true
 # notification names the file. Set to false to save no file and keep the text
 # out of the notification; an undelivered dictation is then lost.
 # keep_undelivered_text = true
+
+# Streaming engines only: when streamed text is output. "live" types each
+# segment as you speak (no post-processing). "on_stop" transcribes while you
+# speak but types nothing until you stop, then processes the whole transcript
+# once, like a batch dictation (text cleanup, the post-process command, the
+# output mode).
+# streaming_commit = "live"
+
+# Streaming engines: a file that shows the words heard so far, for an OSD or
+# status bar ("auto" = $XDG_RUNTIME_DIR/voxtype/live_text). Emptied when the
+# dictation is over.
+# streaming_preview_file = "auto"
+# With streaming_commit = "on_stop": on stop, transcribe the whole recording
+# again with the engine's batch mode and output that instead of the streamed
+# text (kept if the pass fails). More accurate, and slower to arrive.
+# streaming_final_pass = false
 
 # Custom driver order for type mode (optional)
 # Default order: wtype -> dotool -> ydotool -> clipboard
@@ -344,6 +451,8 @@ type_delay_ms = 0
 # model = "qwen3"
 # api_key_file = "~/.config/llama/key"
 # prompt = "..."        # replaces the built-in cleanup instructions
+# reasoning_effort = "low"  # sent as reasoning_effort; reasoning models think
+#                           # first by default, which adds latency
 
 [output.notification]
 # Show notification when recording starts (hotkey pressed)
@@ -504,6 +613,27 @@ enabled = true
 # record_app = true
 # Window titles can hold email subjects, document names and URLs.
 # record_window_title = false
+
+# Local speech-to-text API: an OpenAI-compatible POST /v1/audio/transcriptions
+# served by the daemon with the model it already has loaded, for tools that
+# take an OpenAI base URL (http://127.0.0.1:8573/v1). Off by default.
+# Restart the daemon after changing.
+# [api]
+# enabled = false
+# Any address other than loopback exposes the API to the network; set a key
+# (api_key_file below) if you do that.
+# host = "127.0.0.1"
+# port = 8573
+# max_upload_mb = 25
+# max_audio_secs = 600
+# Requests allowed to wait while another API request transcribes; the rest
+# get HTTP 429.
+# max_queued_requests = 4
+# Require `Authorization: Bearer <key>` on every request except /healthz.
+# The key is read from VOXTYPE_LOCAL_API_KEY, this file, the systemd
+# credential voxtype-local-api-key, or ~/.config/voxtype/keys/local-api;
+# with none of them the API needs no key. Never put the key itself here.
+# api_key_file = "~/.config/voxtype/keys/local-api"
 
 # Native Linux system tray is enabled by default. Set false to opt out.
 # [tray]
