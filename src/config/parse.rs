@@ -11,10 +11,34 @@ use super::Config;
 pub fn parse_config_with_defaults(contents: &str) -> Result<Config, toml::de::Error> {
     let defaults = toml::Value::try_from(Config::default())
         .expect("Config::default() must be serializable to TOML");
-    let user: toml::Value = toml::from_str(contents)?;
+    let user = parse_user_toml(contents)?;
     let mut merged = defaults;
     merge_toml_values(&mut merged, user);
     merged.try_into()
+}
+
+/// Parse the user's TOML and rewrite vendor-fork keys that upstream later
+/// shipped under another name.
+///
+/// `[output] streaming_delivery = "end" | "live"` (vendor, before 1.4.0) is
+/// upstream's `streaming_commit = "on_stop" | "live"`. A serde alias is not
+/// enough: the user's table is merged over the serialized defaults, which
+/// already hold `streaming_commit`, and the duplicate would reject the
+/// whole `[output]` section. An explicit `streaming_commit` wins.
+fn parse_user_toml(contents: &str) -> Result<toml::Value, toml::de::Error> {
+    let mut user: toml::Value = toml::from_str(contents)?;
+    if let Some(output) = user.get_mut("output").and_then(toml::Value::as_table_mut) {
+        if let Some(legacy) = output.remove("streaming_delivery") {
+            if !output.contains_key("streaming_commit") {
+                let commit = match legacy.as_str() {
+                    Some("end") => toml::Value::String("on_stop".into()),
+                    _ => legacy,
+                };
+                output.insert("streaming_commit".into(), commit);
+            }
+        }
+    }
+    Ok(user)
 }
 
 /// Parse a config, discarding only the sections that fail rather than the
@@ -42,7 +66,7 @@ pub fn parse_config_salvaging(contents: &str) -> Result<(Config, Vec<String>), t
     }
 
     // Syntax errors surface here and stay fatal.
-    let user: toml::Value = toml::from_str(contents)?;
+    let user = parse_user_toml(contents)?;
     let toml::Value::Table(user_table) = user else {
         // A non-table top level is not a config we can reason about; let the
         // original error stand.
@@ -325,6 +349,22 @@ key = "F13"
 
         let cfg = parse_config_with_defaults("[output]\nkeep_undelivered_text = false\n").unwrap();
         assert!(!cfg.output.keep_undelivered_text);
+        // Vendor: the pre-1.4.0 `streaming_delivery` key maps onto
+        // `streaming_commit` without costing the rest of `[output]`.
+        let (cfg, rejected) = parse_config_salvaging(
+            "[output]\nmode = \"paste\"\npaste_keys = \"ctrl+v\"\nstreaming_delivery = \"end\"\n",
+        )
+        .unwrap();
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(cfg.output.streaming_commit, crate::config::StreamingCommit::OnStop);
+        assert_eq!(cfg.output.paste_keys.as_deref(), Some("ctrl+v"));
+        let cfg = parse_config_with_defaults("[output]\nstreaming_delivery = \"live\"\n").unwrap();
+        assert_eq!(cfg.output.streaming_commit, crate::config::StreamingCommit::Live);
+        let cfg = parse_config_with_defaults(
+            "[output]\nstreaming_delivery = \"end\"\nstreaming_commit = \"live\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.output.streaming_commit, crate::config::StreamingCommit::Live);
     }
 
     #[test]

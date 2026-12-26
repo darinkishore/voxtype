@@ -42,10 +42,11 @@ pub struct OutputConfig {
     /// batch dictation (text processing with the recording's profile
     /// vocabulary, the post-process command, the output mode).
     ///
-    /// Vendor alias: the fork's earlier `streaming_delivery = "end"` (and
-    /// `"live"`) still parse into this setting; upstream's `on_stop` path
-    /// replaced the fork's own deferred delivery.
-    #[serde(default, alias = "streaming_delivery")]
+    /// Vendor: the fork's earlier `streaming_delivery = "end"` (and
+    /// `"live"`) is rewritten to this key when a config file is read (see
+    /// `config::parse`); upstream's `on_stop` path replaced the fork's own
+    /// deferred delivery.
+    #[serde(default)]
     pub streaming_commit: StreamingCommit,
 
     /// File that mirrors what a streaming session has heard so far
@@ -624,10 +625,13 @@ mod tests {
 
     #[test]
     fn vendor_streaming_delivery_end_is_on_stop() {
-        let cfg: Config = toml::from_str("[output]\nstreaming_delivery = \"end\"\n").unwrap();
+        let cfg = crate::config::parse::parse_config_with_defaults(
+            "[output]\nstreaming_delivery = \"end\"\n",
+        )
+        .unwrap();
         assert_eq!(cfg.output.streaming_commit, StreamingCommit::OnStop);
-        let cfg: Config = toml::from_str("[output]\nstreaming_delivery = \"live\"\n").unwrap();
-        assert_eq!(cfg.output.streaming_commit, StreamingCommit::Live);
+        let cfg: Config = toml::from_str("[output]\nstreaming_commit = \"end\"\n").unwrap();
+        assert_eq!(cfg.output.streaming_commit, StreamingCommit::OnStop);
     }
 
     #[test]
