@@ -3748,8 +3748,13 @@ impl Daemon {
             }
         }
 
-        let prefer_whisper =
-            self.config.engine.info().location == crate::config::EngineLocation::Cloud;
+        // Vendor: OpenAI Realtime recovers with its own paced batch path,
+        // as it did before 1.4.0 classified every cloud engine; its worker
+        // already reconnects and replays, and a local Whisper model is
+        // usually not installed alongside it.
+        let prefer_whisper = self.config.engine.info().location
+            == crate::config::EngineLocation::Cloud
+            && self.config.engine != crate::config::TranscriptionEngine::OpenaiRealtime;
         let fallback = if prefer_whisper { "Whisper" } else { "batch" };
         tracing::warn!(
             "Streaming session ended without text; recovering {:.1}s with {} transcription",
