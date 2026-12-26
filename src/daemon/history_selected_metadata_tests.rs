@@ -113,7 +113,9 @@ async fn held_stream_text_metadata(name: &str, buffered: bool) {
         let event = tokio::time::timeout(Duration::from_secs(10), handle.as_mut().unwrap().events.recv()).await.unwrap();
         // Stop before the first event is routed, so that without buffering
         // the session also holds every word instead of typing it.
-        if !stopped { daemon.stop_active_recording(&mut state, &mut capture, &mut chain, &mut None).await; stopped = true; }
+        // Vendor: `stop_active_recording` keeps the typing surface; the
+        // disowning stop this case covers is `request_streaming_stop(.., true)`.
+        if !stopped { daemon.request_streaming_stop(&mut capture, &mut chain, true).await; stopped = true; }
         daemon.handle_streaming_event(event, &mut state, &mut capture, &mut handle, &mut session, &mut chain).await;
     }
     let task = daemon.transcription_task.take().expect("held text must reach the batch result path");

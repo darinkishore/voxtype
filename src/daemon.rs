@@ -13578,10 +13578,13 @@ while True:
         );
     }
 
-    /// A push-to-talk or signal stop takes the typing surface away from an
-    /// ElevenLabs session as from any other streaming backend. Its last
-    /// phrase, which the stop's commit answers, arrives held and is typed
-    /// once when the session ends.
+    /// Upstream: a push-to-talk or signal stop takes the typing surface
+    /// away from an ElevenLabs session as from any other streaming backend.
+    /// Vendor stop/drain boundary: the stop keeps the typing surface for
+    /// every backend, so the phrase the stop's commit answers is delivered
+    /// as it arrives; the watchdog still bounds the drain. The disowning
+    /// helper itself stays covered by the tests below that call
+    /// `request_streaming_stop(.., true)` directly.
     #[tokio::test]
     async fn an_elevenlabs_stop_disowns_the_typing_surface_like_any_other() {
         for engine in [TranscriptionEngine::ElevenLabs, TranscriptionEngine::Soniox] {
@@ -13598,8 +13601,8 @@ while True:
                 .stop_active_recording(&mut state, &mut None, &mut chain, &mut None)
                 .await;
 
-            assert!(chain.is_none(), "{engine}");
-            assert!(daemon.disowned_streaming_chain.is_some(), "{engine}");
+            assert!(chain.is_some(), "{engine}");
+            assert!(daemon.disowned_streaming_chain.is_none(), "{engine}");
             assert!(daemon.streaming_stop_deadline.is_some(), "{engine}");
         }
     }
@@ -14227,7 +14230,11 @@ while True:
             let outputs = Outputs::default();
             let mut daemon = daemon_with(config, &outputs, Arc::new(engine("batch", &calls)));
             let mut s = Session::start(&mut daemon).await;
-            s.stop(&mut daemon).await;
+            // Vendor: `stop_active_recording` keeps the typing surface, so
+            // exercise the disowning stop this test is about directly.
+            daemon
+                .request_streaming_stop(&mut s.capture, &mut s.chain, true)
+                .await;
             s.event(&mut daemon, final_("late words")).await;
             s.end(&mut daemon).await;
             assert_eq!(outputs.delivered.all(), vec!["POST:late words".to_string()]);
