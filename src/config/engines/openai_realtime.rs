@@ -151,3 +151,16 @@ impl Default for OpenaiRealtimeConfig {
         }
     }
 }
+
+impl OpenaiRealtimeConfig {
+    /// Apply environment overrides, creating the section only when one of
+    /// its variables is set. `OPENAI_API_KEY` (the standard OpenAI SDK
+    /// variable) becomes the section's `api_key`, as it did when load.rs
+    /// read every variable inline.
+    pub(crate) fn apply_env(slot: &mut Option<Self>, env: &crate::config::load::Env) {
+        if let Some(key) = env.var("OPENAI_API_KEY") {
+            slot.get_or_insert_with(OpenaiRealtimeConfig::default)
+                .api_key = Some(key);
+        }
+    }
+}
