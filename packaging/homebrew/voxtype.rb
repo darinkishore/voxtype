@@ -1,132 +1,84 @@
 class Voxtype < Formula
-  desc "Push-to-talk voice-to-text for macOS and Linux"
+  desc "Push-to-talk voice-to-text for Linux and macOS"
   homepage "https://voxtype.io"
-  url "https://github.com/peteonrails/voxtype/archive/refs/tags/v0.6.0-rc.1.tar.gz"
-  sha256 "PLACEHOLDER_SHA256"
+  version "1.4.5"
   license "MIT"
-  head "https://github.com/peteonrails/voxtype.git", branch: "feature/macos-release"
+  head "https://github.com/peteonrails/voxtype.git", branch: "main"
 
-  depends_on "cmake" => :build
-  depends_on "rust" => :build
-  depends_on "pkg-config" => :build
+  conflicts_with "voxtype-rc", because: "both install the voxtype binary"
 
-  # macOS dependencies
-  on_macos do
-    depends_on "portaudio"
+  on_linux do
+    on_intel do
+      url "https://github.com/peteonrails/voxtype/releases/download/v1.4.5/voxtype-1.4.5-linux-x86_64-avx2"
+      sha256 "35f3b942da26d7e4f0b2a069fae5a74de2ccff8571678205994f951f64c3ce0c"
+    end
+
+    on_arm do
+      url "https://github.com/peteonrails/voxtype/releases/download/v1.4.5/voxtype-1.4.5-linux-aarch64-cpu"
+      sha256 "a36b8b515b3fe95aa0f08bfbb9e13bc1e55e356e82556ad6061fcdb49f974160"
+    end
+
+    depends_on "alsa-lib"
   end
 
-  # Linux dependencies
-  on_linux do
-    depends_on "alsa-lib"
-    depends_on "libxkbcommon"
+  on_macos do
+    url "https://github.com/peteonrails/voxtype/archive/refs/tags/v1.4.5.tar.gz"
+    sha256 "c76f2032f0a7af089a52ba966b91667297552f61eaf07b49e19ba30a09627e4d"
+
+    depends_on "cmake" => :build
+    depends_on "pkg-config" => :build
+    depends_on "rust" => :build
   end
 
   def install
-    # Build release binary with parakeet support on macOS
-    if OS.mac?
-      system "cargo", "install", *std_cargo_args, "--features", "parakeet"
+    if OS.linux?
+      binary = Hardware::CPU.arm? ? "voxtype-1.4.5-linux-aarch64-cpu" : "voxtype-1.4.5-linux-x86_64-avx2"
+      bin.install binary => "voxtype"
     else
       system "cargo", "install", *std_cargo_args
     end
   end
 
   def post_install
-    # Create config directory
     (var/"voxtype").mkpath
-
-    # Create app bundle for macOS permissions
-    if OS.mac?
-      # Create app bundle in Homebrew prefix (writable by Homebrew)
-      app_path = prefix/"Voxtype.app"
-      contents_path = app_path/"Contents"
-      macos_path = contents_path/"MacOS"
-      resources_path = contents_path/"Resources"
-
-      # Create directory structure
-      macos_path.mkpath
-      resources_path.mkpath
-
-      # Copy binary to app bundle (named voxtype-bin to match CFBundleExecutable)
-      cp bin/"voxtype", macos_path/"voxtype-bin"
-
-      # Create Info.plist
-      info_plist = <<~PLIST
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>CFBundleExecutable</key>
-            <string>voxtype-bin</string>
-            <key>CFBundleIdentifier</key>
-            <string>io.voxtype.daemon</string>
-            <key>CFBundleName</key>
-            <string>Voxtype</string>
-            <key>CFBundleDisplayName</key>
-            <string>Voxtype</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>#{version}</string>
-            <key>CFBundleVersion</key>
-            <string>#{version}</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>13.0</string>
-            <key>LSUIElement</key>
-            <true/>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>NSMicrophoneUsageDescription</key>
-            <string>Voxtype needs microphone access for speech-to-text transcription.</string>
-            <key>NSAppleEventsUsageDescription</key>
-            <string>Voxtype needs accessibility access to type transcribed text.</string>
-            <key>NSInputMonitoringUsageDescription</key>
-            <string>Voxtype monitors keyboard input to detect your push-to-talk hotkey.</string>
-        </dict>
-        </plist>
-      PLIST
-
-      (contents_path/"Info.plist").write(info_plist)
-
-      # Sign the app bundle
-      system "codesign", "--force", "--deep", "--sign", "-", app_path
-
-      # Create symlink in ~/Applications for easy access
-      user_apps = Pathname.new(Dir.home)/"Applications"
-      user_apps.mkpath rescue nil
-      user_app_link = user_apps/"Voxtype.app"
-
-      # Remove old symlink/app if exists
-      user_app_link.rmtree if user_app_link.exist? || user_app_link.symlink?
-
-      # Create symlink
-      begin
-        FileUtils.ln_sf(app_path, user_app_link)
-        ohai "Created #{user_app_link} -> #{app_path}"
-      rescue => e
-        opoo "Could not create symlink in ~/Applications: #{e.message}"
-      end
-    end
   end
 
   def caveats
-    <<~EOS
-      Voxtype.app has been installed and linked to ~/Applications.
+    if OS.linux?
+      <<~EOS
+        Voxtype stable (#{version}) installed.
+        To test 2.0 release candidates instead, install `peteonrails/voxtype/voxtype-rc`.
 
-      To get started, open Voxtype.app:
-        open ~/Applications/Voxtype.app
+        Get started:
+          1. Download a speech model:
+               voxtype setup --download
+          2. Configure your compositor hotkey (recommended, no input group needed):
+               voxtype setup compositor hyprland   # or sway, river
+             Or add yourself to the input group for evdev hotkeys:
+               sudo usermod -aG input $USER
+          3. Start the daemon:
+               voxtype daemon
+             Or install the systemd user service:
+               voxtype setup systemd
 
-      Voxtype will automatically:
-        - Download a speech model on first launch
-        - Prompt for Microphone and Accessibility permissions
+        Install a typing driver for your desktop (e.g. wtype on Wayland, dotool, or ydotool).
+        Check setup health anytime with: voxtype doctor
+      EOS
+    else
+      <<~EOS
+        Voxtype has been installed to #{opt_bin}/voxtype.
 
-      Default hotkey: fn (Globe key)
-      More info: voxtype --help
-    EOS
+        Get started:
+          voxtype configure
+
+        Grant Microphone and Accessibility permissions when prompted.
+        More info: voxtype --help
+      EOS
+    end
   end
 
   service do
-    # Use app bundle path for proper macOS permissions
-    run [opt_prefix/"Voxtype.app/Contents/MacOS/voxtype-bin", "daemon"]
+    run [opt_bin/"voxtype", "daemon"]
     keep_alive true
     log_path var/"log/voxtype.log"
     error_log_path var/"log/voxtype.log"
